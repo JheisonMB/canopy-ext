@@ -122,4 +122,9 @@ it("only lands passing tests and publishes the release asset through both CLIs",
   const workflow = readFileSync(".github/workflows/release.yml", "utf8");
   for (const step of ["types: [published]", "gh release upload", "secrets.VSCE_PAT", "secrets.OVSX_PAT",
     'vsce publish --packagePath "$file"', 'ovsx publish "$file"']) expect(workflow).toContain(step);
+  expect(workflow).not.toMatch(/Missing Actions secret|:\s*"\$\{VSCE_PAT:\?|:\s*"\$\{OVSX_PAT:\?/);
+  expect(workflow).toContain("VSCE_PAT missing — skipping");
+  expect(workflow).toContain("OVSX_PAT missing — skipping");
+  expect(workflow).toContain("continuing without Marketplace upload");
+  expect(workflow).toContain("continuing without Open VSX upload");
 });

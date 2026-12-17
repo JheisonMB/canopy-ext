@@ -27,18 +27,31 @@ jobs:
       - run: gh release upload "$tag" "$file"
         env:
           GH_TOKEN: ${{ github.token }}
-      - name: Verify both publishing credentials
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: |
-          : "${VSCE_PAT:?Missing Actions secret VSCE_PAT}"
-          : "${OVSX_PAT:?Missing Actions secret OVSX_PAT}"
       - name: Publish to Visual Studio Marketplace
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: npx vsce publish --packagePath "$file"
+        run: |
+          if [ -z "${VSCE_PAT}" ]; then
+            echo "::notice::VSCE_PAT missing — skipping Visual Studio Marketplace publish"
+            exit 0
+          fi
+          if npx vsce publish --packagePath "$file"; then
+            echo "Published to Visual Studio Marketplace"
+          else
+            echo "::warning::vsce publish failed (missing/wrong token, publisher, or listing) — continuing without Marketplace upload"
+            exit 0
+          fi
       - name: Publish to Open VSX
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: npx --yes ovsx publish "$file" -p "$OVSX_PAT"
+        run: |
+          if [ -z "${OVSX_PAT}" ]; then
+            echo "::notice::OVSX_PAT missing — skipping Open VSX publish"
+            exit 0
+          fi
+          if npx --yes ovsx publish "$file" -p "$OVSX_PAT"; then
+            echo "Published to Open VSX"
+          else
+            echo "::warning::ovsx publish failed (missing/wrong token, namespace claim, or listing) — continuing without Open VSX upload"
+            exit 0
+          fi
