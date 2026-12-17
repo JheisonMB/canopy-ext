@@ -28,4 +28,4 @@ Run each with `npm run`.
 
 ## Create a local VSIX
 
-Save any needed smoke profiles and reports first. `npm run package` uses Bash to run `scripts/package-prep.sh`, which removes root `attempt-tabs-*/`, `.playwright-mcp/`, `playwright-report/` and `test-results/`. It then builds and runs `vsce package --no-dependencies` to produce a local `.vsix`. See [maintainer notes](maintainers.md) for optional delivery automation.
+Save any needed smoke profiles and reports first. `npm run package` uses Bash to run `scripts/package-prep.sh`, which removes root `attempt-tabs-*/`, `.playwright-mcp/`, `playwright-report/` and `test-results/`. It then runs `vsce package --no-dependencies`. The `vscode:prepublish` hook builds both bundles once. VSCE rewrites relative README links using the GitHub repository. To choose a filename, use `npm run package -- --out canopy-ext-feature.vsix`. See the [maintainer notes](maintainers.md) for dual publication and optional local delivery.

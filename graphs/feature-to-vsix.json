@@ -1,7 +1,7 @@
 {
   "format_version": 6,
   "name": "Feature to VSIX",
-  "description": "Manual feature delivery for canopy-ext. Requires npm dependencies plus Windows-host Cursor/VS Code and WSL remote servers. Install runs scripts/install-vsix.sh: Windows cursor+code via cmd.exe (PATH or /mnt/c/Windows/System32), then ~/.vscode-server code-server (required; Remote–WSL) and ~/.cursor-server cursor-server (optional if mid-update). Install check also asserts a lobo1111.canopy-ext-* folder exists under ~/.vscode-server/extensions. Package failures route to Fix Package before retry. Agents never commit/package/install.",
+  "description": "Requires clean git at Start, gh authenticated to lobo1111/canopy-ext and Actions secrets VSCE_PAT and OVSX_PAT for marketplace publishing. Issue and branch → tested squash PR → GitHub Release → asynchronous dual publish and local delivery. Requires npm dependencies plus Windows-host Cursor/VS Code and WSL remote servers. Install runs scripts/install-vsix.sh: Windows cursor+code via cmd.exe (PATH or /mnt/c/Windows/System32), then ~/.vscode-server code-server (required; Remote–WSL) and ~/.cursor-server cursor-server (optional if mid-update). Install check also asserts a lobo1111.canopy-ext-* folder exists under ~/.vscode-server/extensions. Package failures route to Fix Package before retry. Agents never commit/package/install.",
   "nodes": [
     {
       "name": "Test",
@@ -13,13 +13,31 @@
       "position": 3
     },
     {
+      "name": "Land",
+      "kind": "check",
+      "config": {
+        "command": "flock -n -E 75 \"$(git rev-parse --git-common-dir)/delivery.lock\" node scripts/gh-delivery.mjs land",
+        "timeout_seconds": 600
+      },
+      "position": 4
+    },
+    {
+      "name": "Release",
+      "kind": "check",
+      "config": {
+        "command": "flock -n -E 75 \"$(git rev-parse --git-common-dir)/delivery.lock\" node scripts/gh-delivery.mjs release",
+        "timeout_seconds": 600
+      },
+      "position": 5
+    },
+    {
       "name": "Package",
       "kind": "check",
       "config": {
         "command": "npm run package -- --out canopy-ext-feature.vsix && test -s canopy-ext-feature.vsix",
         "timeout_seconds": 900
       },
-      "position": 4
+      "position": 6
     },
     {
       "name": "Install",
@@ -28,16 +46,16 @@
         "command": "bash scripts/install-vsix.sh ./canopy-ext-feature.vsix && test -n \"$(ls -d \"$HOME\"/.vscode-server/extensions/lobo1111.canopy-ext-* 2>/dev/null | head -1)\"",
         "timeout_seconds": 900
       },
-      "position": 5
+      "position": 7
     },
     {
       "name": "Start",
       "kind": "check",
       "config": {
-        "command": "true",
-        "timeout_seconds": 30
+        "command": "flock -n -E 75 \"$(git rev-parse --git-common-dir)/delivery.lock\" node scripts/gh-delivery.mjs start",
+        "timeout_seconds": 180
       },
-      "position": 6
+      "position": 0
     }
   ],
   "ensembles": [
@@ -95,6 +113,16 @@
   "edges": [
     {
       "from_node": "Test",
+      "to_node": "Land",
+      "condition": "pass"
+    },
+    {
+      "from_node": "Land",
+      "to_node": "Release",
+      "condition": "pass"
+    },
+    {
+      "from_node": "Release",
       "to_node": "Package",
       "condition": "pass"
     },

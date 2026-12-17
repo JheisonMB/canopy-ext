@@ -1,0 +1,37 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import manifest from "../../package.json";
+
+function hasListingHeader(bytes: Buffer) {
+  return bytes.length >= 24 &&
+    bytes.subarray(0, 16).toString("hex") === "89504e470d0a1a0a0000000d49484452" &&
+    bytes.readUInt32BE(16) === 128 && bytes.readUInt32BE(20) === 128;
+}
+
+describe("Marketplace release", () => {
+  it("uses the same identity and repository across both listings", () => {
+    const id = manifest.publisher + "." + manifest.name;
+    expect(id).toBe("lobo1111.canopy-ext");
+    expect(manifest.repository.url).toBe("https://github.com/lobo1111/canopy-ext");
+    const readme = readFileSync("README.md", "utf8");
+    expect(readme).toContain("https://marketplace.visualstudio.com/items?itemName=" + id);
+    expect(readme).toContain("https://open-vsx.org/extension/" + id.replace(".", "/"));
+  });
+
+  it("ships a 128px PNG and rejects the activity SVG and malformed headers", () => {
+    const png = readFileSync(manifest.icon);
+    expect(hasListingHeader(png)).toBe(true);
+    const activity = manifest.contributes.viewsContainers.activitybar[0];
+    expect(hasListingHeader(readFileSync(activity.icon))).toBe(false);
+    expect(hasListingHeader(png.subarray(0, 20))).toBe(false);
+    const resized = Buffer.from(png);
+    resized.writeUInt32BE(32, 20);
+    expect(hasListingHeader(resized)).toBe(false);
+  });
+
+  it("keeps repository checks and link rewriting enabled and excludes private specs", () => {
+    expect(manifest.scripts.package).toContain("vsce package --no-dependencies");
+    expect(manifest.scripts.package).not.toMatch(/--allow-missing-repository|--no-rewrite-relative-links/);
+    expect(readFileSync(".vscodeignore", "utf8").split(/\r?\n/)).toContain("specs/**");
+  });
+});

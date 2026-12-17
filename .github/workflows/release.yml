@@ -1,0 +1,44 @@
+name: Publish extension
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      file: canopy-ext.vsix
+      tag: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify release version
+        run: test "$tag" = "v$(node -p "require('./package.json').version")"
+      - run: npm ci
+      - run: npm run package -- --out "$file"
+      - run: gh release upload "$tag" "$file"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Verify both publishing credentials
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          : "${VSCE_PAT:?Missing Actions secret VSCE_PAT}"
+          : "${OVSX_PAT:?Missing Actions secret OVSX_PAT}"
+      - name: Publish to Visual Studio Marketplace
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: npx vsce publish --packagePath "$file"
+      - name: Publish to Open VSX
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: npx --yes ovsx publish "$file" -p "$OVSX_PAT"

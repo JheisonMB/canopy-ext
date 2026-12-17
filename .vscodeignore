@@ -23,6 +23,7 @@ vitest.config.ts
 
 
 graphs/**
+specs/**
 attempt-tabs-*/**
 .playwright-mcp/**
 playwright-report/**
