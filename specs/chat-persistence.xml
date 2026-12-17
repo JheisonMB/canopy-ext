@@ -1,0 +1,15 @@
+<spec>
+<objective>Users can reopen and continue every general, project context and item chat after Reload Window or a VS Code restart until they explicitly delete it.</objective>
+<functional_requirements>
+1. Persist every thread including empty and inactive chats, stable IDs, titles, display order, ordered messages with metadata and active selection per chatParentKey. Restore before getOrCreateParent creates a default thread or the webview publishes initial state.
+2. Save changes continuously in durable local VS Code extension storage. Closing views, switching projects, starting chats, age and history size must never remove chats or truncate transcripts.
+3. Persist deleteChat for the selected thread only. Prevent late writes from restoring it. Preserve siblings and unrelated scopes. After deleting the last chat, show a fresh empty thread.
+4. Preserve received content on interrupted turns. Restore idle without replaying requests, tools or approvals.
+5. Add chat persistence tests recreating ChatService against the same storage for multiple threads in each scope, selection, continuation, interrupted turns and deletion across two reloads. Report npm test output and manual Developer Reload Window results verifying retained and deleted chats.
+</functional_requirements>
+<non_functional_requirements>Serialize writes to prevent stale updates. Surface storage errors and preserve existing data on read failure.</non_functional_requirements>
+<constraints>Keep scope isolation. Never log transcripts or persist live process handles.</constraints>
+<in_scope>src/services/chatService.ts, extension activation, local storage, chat state publishing and tests.</in_scope>
+<out_of_scope>Cross-device sync and resuming running processes.</out_of_scope>
+<guidelines>Use chatParentKey for identity and restore thread maps from versioned records. Test with an isolated VS Code profile.</guidelines>
+</spec>

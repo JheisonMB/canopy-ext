@@ -1,0 +1,96 @@
+{
+  "format_version": 6,
+  "name": "Extension delivery",
+  "description": "Run manually per extension spec. Requires installed npm dependencies, a VS Code test environment and Cursor Server in WSL for installation.",
+  "nodes": [
+    {
+      "name": "Design",
+      "kind": "agent",
+      "config": {
+        "platform": "codex",
+        "timeout_minutes": 15,
+        "prompt_template": "{{spec_content}}\n\nRead the project and trace the relevant extension, shared contracts and webview code. Without editing files, return a technical plan with concrete files, data flow, compatibility risks, acceptance criteria and test cases.\nNever commit, publish, package or install. Report missing prerequisites as blockers."
+      },
+      "position": 0
+    },
+    {
+      "name": "UX UI",
+      "kind": "agent",
+      "config": {
+        "platform": "codex",
+        "timeout_minutes": 15,
+        "prompt_template": "{{spec_content}}\n\nTechnical design:\n{{output:Design}}\nReview existing VS Code patterns and theme tokens. Without editing files, specify interaction states, keyboard and focus behavior, accessibility, errors and observable acceptance tests. For internal changes state which visible behavior must remain unchanged.\nNever commit, publish, package or install. Report missing prerequisites as blockers."
+      },
+      "position": 1
+    },
+    {
+      "name": "Implement",
+      "kind": "agent",
+      "config": {
+        "platform": "codex",
+        "timeout_minutes": 45,
+        "prompt_template": "{{spec_content}}\n\nDesign:\n{{output:Design}}\nUX/UI:\n{{output:UX UI}}\nLatest feedback:\n{{previous_feedback}}\nInspect current changes first. Implement the spec and add or update Vitest unit tests covering normal and failure paths. Preserve unrelated work. On retry diagnose and fix reported failures without weakening checks. Report files changed and coverage.\nNever commit, publish, package or install. Report missing prerequisites as blockers."
+      },
+      "position": 2
+    },
+    {
+      "name": "Test",
+      "kind": "check",
+      "config": {
+        "command": "npm run typecheck && npm run lint && npm run test:unit && npm run build && npm run test:integration",
+        "timeout_seconds": 900
+      },
+      "position": 3
+    },
+    {
+      "name": "Package",
+      "kind": "check",
+      "config": {
+        "command": "npm run package -- --out canopy-ext-local.vsix && test -s canopy-ext-local.vsix",
+        "timeout_seconds": 900
+      },
+      "position": 4
+    },
+    {
+      "name": "Install",
+      "kind": "check",
+      "config": {
+        "command": "server=$(ls -t \"$HOME\"/.cursor-server/bin/*/bin/cursor-server | head -n 1) && test -x \"$server\" && \"$server\" --install-extension ./canopy-ext-local.vsix --force",
+        "timeout_seconds": 900
+      },
+      "position": 5
+    }
+  ],
+  "edges": [
+    {
+      "from_node": "Design",
+      "to_node": "UX UI",
+      "condition": "pass"
+    },
+    {
+      "from_node": "UX UI",
+      "to_node": "Implement",
+      "condition": "pass"
+    },
+    {
+      "from_node": "Implement",
+      "to_node": "Test",
+      "condition": "pass"
+    },
+    {
+      "from_node": "Test",
+      "to_node": "Package",
+      "condition": "pass"
+    },
+    {
+      "from_node": "Package",
+      "to_node": "Install",
+      "condition": "pass"
+    },
+    {
+      "from_node": "Test",
+      "to_node": "Implement",
+      "condition": "fail"
+    }
+  ]
+}

@@ -1,0 +1,107 @@
+{
+  "format_version": 6,
+  "name": "Feature to VSIX",
+  "description": "Manual feature delivery for canopy-ext. Requires npm dependencies plus Windows-host Cursor/VS Code and WSL remote servers. Install runs scripts/install-vsix.sh: Windows cursor+code via cmd.exe (PATH or /mnt/c/Windows/System32), then ~/.vscode-server code-server (required; Remote–WSL) and ~/.cursor-server cursor-server (optional if mid-update). Install check also asserts a lobo1111.canopy-ext-* folder exists under ~/.vscode-server/extensions. Package failures route to Fix Package before retry. Agents never commit/package/install.",
+  "nodes": [
+    {
+      "name": "Test",
+      "kind": "check",
+      "config": {
+        "command": "npm run typecheck && npm run test:unit",
+        "timeout_seconds": 900
+      },
+      "position": 3
+    },
+    {
+      "name": "Package",
+      "kind": "check",
+      "config": {
+        "command": "npm run package -- --out canopy-ext-feature.vsix && test -s canopy-ext-feature.vsix",
+        "timeout_seconds": 900
+      },
+      "position": 4
+    },
+    {
+      "name": "Install",
+      "kind": "check",
+      "config": {
+        "command": "bash scripts/install-vsix.sh ./canopy-ext-feature.vsix && test -n \"$(ls -d \"$HOME\"/.vscode-server/extensions/lobo1111.canopy-ext-* 2>/dev/null | head -1)\"",
+        "timeout_seconds": 900
+      },
+      "position": 5
+    },
+    {
+      "name": "Start",
+      "kind": "check",
+      "config": {
+        "command": "true",
+        "timeout_seconds": 30
+      },
+      "position": 6
+    }
+  ],
+  "ensembles": [
+    {
+      "name": "Design",
+      "kind": "cascade",
+      "crew": "codex-cursor",
+      "entry_from_node": "Start",
+      "entry_condition": "pass",
+      "on_pass_to": { "ensemble": "UX UI" },
+      "timeout_minutes": 15,
+      "min_pass": 1,
+      "prompt_template": "{{spec_content}}\n\nRead the project and trace the relevant extension, shared contracts and webview code. Without editing files, return a technical plan with concrete files, data flow, compatibility risks, acceptance criteria and test cases.\nNever commit, publish, package or install. Report missing prerequisites as blockers."
+    },
+    {
+      "name": "UX UI",
+      "kind": "cascade",
+      "crew": "codex-cursor",
+      "entry_from_node": { "ensemble": "Design" },
+      "entry_condition": "pass",
+      "on_pass_to": { "ensemble": "Implement" },
+      "timeout_minutes": 15,
+      "min_pass": 1,
+      "prompt_template": "{{spec_content}}\n\nTechnical design:\n{{output:Design (quorum)}}\nIf there is no user-visible change, return \"UI not applicable\" with a brief reason and stop successfully. Otherwise review existing VS Code patterns and theme tokens. Without editing files, specify interaction states, keyboard and focus behavior, accessibility, errors and observable acceptance tests.\nNever commit, publish, package or install. Report missing prerequisites as blockers."
+    },
+    {
+      "name": "Implement",
+      "kind": "cascade",
+      "crew": "codex-cursor",
+      "entry_from_node": { "ensemble": "UX UI" },
+      "entry_condition": "pass",
+      "extra_entry_sources": [
+        {
+          "condition": "fail",
+          "from_node": "Test"
+        }
+      ],
+      "on_pass_to": "Test",
+      "timeout_minutes": 45,
+      "min_pass": 1,
+      "prompt_template": "{{spec_content}}\n\nDesign:\n{{output:Design (quorum)}}\nUX/UI:\n{{output:UX UI (quorum)}}\nLatest feedback:\n{{previous_feedback}}\nInspect current changes first. Implement the spec and add or update Vitest unit tests covering normal and failure paths. Preserve unrelated work. On retry diagnose and fix reported failures without weakening checks. Report files changed and coverage.\nNever commit, publish, package or install. Report missing prerequisites as blockers.\nAgent acceptance = automated checks only (`npm run typecheck` and Vitest, plus Chromium when used). Vitest alone is not enough — fixtures must typecheck. Trusted WSL Ext Host / Remote–WSL UI smoke is human operator follow-up: note it if useful, but do not fail, call graph_report_blocker, or treat a missing Ext Host window as a prerequisite blocker when automated checks pass."
+    },
+    {
+      "name": "Fix Package",
+      "kind": "cascade",
+      "crew": "codex-cursor",
+      "entry_from_node": "Package",
+      "entry_condition": "fail",
+      "on_pass_to": "Package",
+      "timeout_minutes": 20,
+      "min_pass": 1,
+      "prompt_template": "Package check failed. Feedback:\n{{previous_feedback}}\n\nYou are a packaging fixer only. Diagnose why `npm run package` / `vsce` failed and make the smallest durable fix so Package can succeed on retry.\n\nAllowed changes:\n- Remove leftover ephemeral smoke/temp dirs (e.g. `attempt-tabs-*`, Chromium profile junk).\n- Update `.vscodeignore`, `scripts/package-prep.sh`, or the `package` npm script so known junk cannot break `vsce` again.\n- Fix packaging-only config (vsce flags, out path) when the failure is clearly packaging.\n\nForbidden:\n- Do not rewrite product/feature/UI/test logic to make packaging pass.\n- Do not weaken typecheck, Vitest, or other gates.\n- Never commit, publish, package, or install.\n\nIf the failure is a product TypeScript/build error that should have failed Test, call graph_report_blocker naming that gap — do not route work into Implement yourself.\nIf you cannot resolve a genuine packaging issue after the smallest fix, call graph_report_blocker with the exact vsce/npm error.\nOtherwise apply the fix, briefly report what changed, and pass so Package retries."
+    }
+  ],
+  "edges": [
+    {
+      "from_node": "Test",
+      "to_node": "Package",
+      "condition": "pass"
+    },
+    {
+      "from_node": "Package",
+      "to_node": "Install",
+      "condition": "pass"
+    }
+  ]
+}

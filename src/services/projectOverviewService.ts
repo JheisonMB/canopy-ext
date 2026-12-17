@@ -1,0 +1,363 @@
+import { isTerminalSpec, queueProcessor, processorBusy, type QueueRequest } from "@shared/protocol";
+import { applyQueueChange } from "./queueMembershipService";
+import type {
+  ProjectOverviewActivity,
+  ProjectOverviewGraph,
+  ProjectOverviewQueue,
+  ProjectOverviewSignal,
+  ProjectOverviewSnapshot,
+  ProjectOverviewSpec,
+  ProjectOverviewStatus,
+} from "@shared/protocol";
+import type { CanopyClient } from "./canopyClient";
+import type { Logger } from "../output/logger";
+import type { ProjectService } from "./projectService";
+import { accumulateSpecCounts, emptyCounts } from "./specCounts";
+import { specBelongsToProject } from "./projectService";
+
+export class ProjectOverviewService {
+  constructor(
+    private readonly client: CanopyClient,
+    private readonly projects: ProjectService,
+    private readonly logger: Logger,
+  ) {}
+
+  removeFinished(queueId: string, specId: string): Promise<void> {
+    return this.client.queueRemoveSpec(queueId, specId);
+  }
+
+  async changeQueue(change: QueueRequest): Promise<void> {
+    const snapshot = await this.getOverview(change.projectHash);
+    if (!snapshot) throw new Error("Project unavailable");
+    if (change.action === "add" || change.action === "move" || change.action === "remove") {
+      return applyQueueChange(this.client, snapshot, change);
+    }
+    const graph = queueProcessor(snapshot, "preferredId" in change ? change.preferredId : undefined);
+    if (snapshot.queueError || snapshot.projectHash !== change.projectHash || snapshot.status === "offline" ||
+        snapshot.queues[0]?.id !== change.queueId || !graph || graph.id !== change.graphId ||
+        processorBusy(graph) !== (change.action === "stop")) {
+      throw new Error("Queue graph changed or unavailable. Refresh and try again.");
+    }
+    if (change.action === "start") {
+      const needsReset = /^(completed|failed)$/i.test(graph.status);
+      if (needsReset) {
+        try {
+          await this.client.graphControlReset(graph.id);
+        } catch (error) {
+          throw new Error(`Queue reset failed. ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      try {
+        await this.client.graphControlRun(graph.id, { queueId: change.queueId });
+      } catch (error) {
+        if (!needsReset) throw error;
+        throw new Error(`Queue reset succeeded but run failed. ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } else {
+      await this.client.graphControlPause(graph.id);
+    }
+  }
+
+  async getOverview(projectHash: string): Promise<ProjectOverviewSnapshot | undefined> {
+    const project = this.projects.getProject(projectHash);
+    if (!project) {
+      return undefined;
+    }
+
+    const connected = this.projects.getConnection() === "connected";
+    const daemon = this.projects.getDaemonStatus();
+    const daemonLabel = connected
+      ? [
+          "connected",
+          daemon?.version ? `canopy ${daemon.version}` : undefined,
+          daemon?.port ? `:${daemon.port}` : undefined,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : `offline${this.projects.getConnectionError() ? ` — ${this.projects.getConnectionError()}` : ""}`;
+
+    if (!connected) {
+      return {
+        projectHash: project.workdir_hash,
+        name: project.name,
+        path: project.path,
+        status: "offline",
+        daemonLabel,
+        callout:
+          "Daemon offline — start with `canopy daemon start` to load live overview data.",
+        counts: emptyCounts(),
+        specs: [],
+        specsByScope: [],
+        graphs: [],
+        queues: [],
+        activity: [],
+        signalsUnavailable: true,
+        signals: [],
+        updatedAt: Date.now(),
+      };
+    }
+
+    const [specsResult, graphsResult, queuesResult, contextResult] =
+      await Promise.allSettled([
+        this.client.listAllSpecs(),
+        this.client.listGraphs(project.path),
+        this.client.listQueues(),
+        this.client.getProjectContext(project.workdir_hash),
+      ]);
+
+    const allSpecs =
+      specsResult.status === "fulfilled" ? specsResult.value : [];
+    const graphs =
+      graphsResult.status === "fulfilled" ? graphsResult.value : [];
+    const queues =
+      queuesResult.status === "fulfilled" ? queuesResult.value : [];
+    const context =
+      contextResult.status === "fulfilled"
+        ? contextResult.value
+        : { activity: [], project_knowledge: [] };
+
+    for (const result of [specsResult, graphsResult, queuesResult, contextResult]) {
+      if (result.status === "rejected") {
+        this.logger.debug(
+          "Overview partial fetch failed",
+          result.reason instanceof Error
+            ? result.reason.message
+            : String(result.reason),
+        );
+      }
+    }
+
+    const projectGraphIds = new Set(
+      graphs.map((g) => g.id).filter(Boolean),
+    );
+    const graphNameById = new Map(graphs.map((g) => [g.id, g.name]));
+
+    const projectSpecs = allSpecs.filter((spec) =>
+      specBelongsToProject(spec, project.path, projectGraphIds),
+    );
+
+    const counts = emptyCounts();
+    for (const spec of projectSpecs) {
+      accumulateSpecCounts(counts, spec.status);
+    }
+
+    const scopeMap = new Map<string, number>();
+    for (const spec of projectSpecs) {
+      const scope = spec.scope?.trim() || "unscoped";
+      scopeMap.set(scope, (scopeMap.get(scope) ?? 0) + 1);
+    }
+    const specsByScope = [...scopeMap.entries()]
+      .map(([scope, count]) => ({ scope, count }))
+      .sort((a, b) => b.count - a.count || a.scope.localeCompare(b.scope));
+
+    const specs: ProjectOverviewSpec[] = projectSpecs
+      .map((spec) => ({
+        id: spec.id,
+        code: spec.code ?? undefined,
+        name: spec.name,
+        scope: spec.scope ?? undefined,
+        status: spec.status,
+        graphId: spec.graph_id ?? undefined,
+        graphName: spec.graph_id
+          ? graphNameById.get(spec.graph_id)
+          : undefined,
+      }))
+      .sort((a, b) => (a.code ?? a.name).localeCompare(b.code ?? b.name));
+
+    const overviewGraphs: ProjectOverviewGraph[] = graphs
+      .filter((g) => !g.archived)
+      .map((g) => ({
+        id: g.id,
+        name: g.name,
+        status: g.status,
+        queueId: g.queue?.id,
+        queueName: g.queue?.name,
+        currentNode: g.current_node ?? undefined,
+        blocked: Boolean(g.blocked),
+        blocker: g.blocker ?? undefined,
+        createdAt: formatCreatedAt(g.created_at),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    const bindings = new Map<string, string>();
+    let queueError = graphsResult.status === "rejected" || queuesResult.status === "rejected"
+      ? "Queue bindings unavailable" : undefined;
+    for (const graph of overviewGraphs) {
+      if (!graph.queueId && !graph.queueName) continue;
+      const matches = queues.filter(q => graph.queueId
+        ? q.id === graph.queueId : q.name === graph.queueName);
+      if (matches.length !== 1 || !matches[0].id) {
+        queueError = "Cannot identify the current queue";
+        continue;
+      }
+      graph.queueName = matches[0].name;
+      bindings.set(matches[0].id, graph.name);
+    }
+    const overviewQueues: ProjectOverviewQueue[] = queues
+      .filter(q => bindings.has(q.id))
+      .map(q => ({ id: q.id, name: q.name, graphName: bindings.get(q.id) }));
+    let members: ProjectOverviewSnapshot["members"];
+    if (!queueError && overviewQueues.length) {
+      try {
+        members = await this.client.listQueueMembers(overviewQueues[0].id);
+      } catch (error) {
+        queueError = "Cannot read queue. " + String(error);
+      }
+    }
+
+    if (members?.find(member => !isTerminalSpec(member.status))?.status === "running") {
+      // The preferred processor is selected locally in the webview.
+      await Promise.all(overviewGraphs.map(async graph => {
+        const current = graph.currentNode?.trim();
+        if (!current || graph.queueId !== overviewQueues[0].id) return;
+        graph.currentNodeName = null;
+        try {
+          const detail = await this.client.getGraph(graph.id);
+          if (detail.id !== graph.id || (detail.workdir && detail.workdir !== project.path)) return;
+          const byId = detail.nodes.find(node => node.id === current);
+          const matches = byId ? [byId] : detail.nodes.filter(node => node.name.trim() === current);
+          const name = matches.length === 1 ? matches[0].name.trim() : "";
+          if (name && !detail.nodes.some(node => node.id === name)) graph.currentNodeName = name;
+        } catch (error) {
+          this.logger.debug("Queue step unavailable", String(error));
+        }
+      }));
+    }
+
+    const activity: ProjectOverviewActivity[] = [...context.activity]
+      .sort((a, b) => activityTime(b.created_at) - activityTime(a.created_at))
+      .slice(0, 10)
+      .map((entry) => ({
+        id: String(entry.id),
+        when: formatActivityWhen(entry.created_at),
+        source: entry.source ?? "canopy",
+        message: entry.message,
+        kind: entry.kind,
+      }));
+
+    const signals: ProjectOverviewSignal[] = context.project_knowledge
+      .slice(0, 6)
+      .map((node) => ({
+        id: node.id,
+        title: node.title,
+        body: truncate(node.body, 220),
+      }));
+
+    const feedsOffline = specsResult.status === "rejected" && graphsResult.status === "rejected" &&
+      queuesResult.status === "rejected" && contextResult.status === "rejected";
+    const status = deriveStatus({
+      connected: !feedsOffline,
+      counts,
+      graphs: overviewGraphs,
+    });
+
+    return {
+      projectHash: project.workdir_hash,
+      name: project.name,
+      path: project.path,
+      status,
+      daemonLabel: feedsOffline ? "offline" : daemonLabel,
+      callout: buildCallout(status, counts, overviewGraphs),
+      counts,
+      specs,
+      specsByScope,
+      graphs: overviewGraphs,
+      queues: overviewQueues,
+      members,
+      queueError,
+      specsUnavailable: specsResult.status === "rejected",
+      graphsUnavailable: graphsResult.status === "rejected",
+      activity,
+      signalsUnavailable: contextResult.status === "rejected",
+      signals,
+      updatedAt: Date.now(),
+    };
+  }
+}
+
+export function deriveStatus(input: {
+  connected: boolean;
+  counts: { active: number; queued: number };
+  graphs: Array<{ status: string; blocked: boolean }>;
+}): ProjectOverviewStatus {
+  if (!input.connected) {
+    return "offline";
+  }
+  if (
+    input.counts.active > 0 ||
+    input.graphs.some((g) => g.status === "running" || g.blocked)
+  ) {
+    return "active";
+  }
+  if (
+    input.counts.queued > 0 ||
+    input.graphs.some((g) => g.status === "pending" || g.status === "paused")
+  ) {
+    return "queued";
+  }
+  return "idle";
+}
+
+function buildCallout(
+  status: ProjectOverviewStatus,
+  counts: { active: number; queued: number; done: number; total: number },
+  graphs: Array<{ status: string; blocked: boolean; name: string; blocker?: string }>,
+): string | undefined {
+  const blocked = graphs.find((g) => g.blocked);
+  if (blocked) {
+    return `Graph ${blocked.name} is blocked${blocked.blocker ? `: ${blocked.blocker}` : "."}`;
+  }
+  if (status === "active") {
+    return `${counts.active} spec(s) running.`;
+  }
+  if (status === "queued") {
+    return `${counts.queued} spec(s) queued.`;
+  }
+  if (status === "idle") {
+    return `Nothing is running. ${counts.done}/${counts.total || counts.done} specs done across ${graphs.length} graphs.`;
+  }
+  return undefined;
+}
+
+function activityTime(value: number | string | undefined): number {
+  if (typeof value === "number") {
+    return value > 1_000_000_000_000 ? value : value * 1000;
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+function formatActivityWhen(value: number | string | undefined): string {
+  const ms = activityTime(value);
+  if (!ms) {
+    return "—";
+  }
+  return new Date(ms).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatCreatedAt(value: string | null | undefined): string | undefined {
+  if (!value) {
+    return undefined;
+  }
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) {
+    return value.slice(0, 10);
+  }
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function truncate(text: string, max: number): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (normalized.length <= max) {
+    return normalized;
+  }
+  return `${normalized.slice(0, max - 1)}…`;
+}

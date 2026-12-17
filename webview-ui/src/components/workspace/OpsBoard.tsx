@@ -1,0 +1,274 @@
+import { canMoveToGap, dropIntent } from "@shared/queueDrop";
+import { useEffect, useRef, useState, type DragEvent } from "react";
+import { queueProcessor, queueRemovalBlockReason, processorBusy, effectiveGraphStatus, isTerminalSpec, type CleanupRetry, type ProjectOverviewSnapshot,
+  type QueueRequest, type QueueUpdate } from "@shared/protocol";
+import { SectionCard, StatusPill } from "./primitives";
+
+type MoveSource = { action: "move"; specId: string };
+
+// Viewport coordinates keep gaps stable when the strip scrolls.
+export function queueDropTarget(x: number, cards: readonly Pick<DOMRect, "left" | "width">[]) {
+  for (const [i, card] of cards.entries()) {
+    if (x < card.left + card.width / 2) return { gap: i, marker: i + "before" };
+    if (x < card.left + card.width) return { gap: i + 1, marker: i + "after" };
+  }
+  return { gap: cards.length, marker: "end" };
+}
+
+interface Props {
+  backlog: React.ReactNode;
+  overview: ProjectOverviewSnapshot;
+  update?: QueueUpdate;
+  onRetry?: (retry: CleanupRetry) => void;
+  onChange?: (change: QueueRequest) => void;
+  preferredId?: string;
+}
+
+export function OpsBoard({ backlog, overview, update, onChange, onRetry, preferredId }: Props) {
+  const { projectHash, graphs, members, queues, queueError } = overview;
+  const queue = queues[0];
+  const offline = overview.status === "offline";
+  const result = update && update.projectHash === projectHash && update.queueId === queue?.id
+    ? update : undefined;
+  const busy = Boolean(result?.pending || overview.clearingId);
+  const rawIds = members?.map(m => m.id) ?? [];
+  const active = members?.filter(m => !isTerminalSpec(m.status));
+  const codes = new Map(overview.specs.map(spec => [spec.id, spec.code]));
+  const processor = queueProcessor(overview, preferredId);
+  const current = processor?.currentNode?.trim();
+  // Older snapshots can carry a plain step label without a resolution result.
+  const label = processor?.currentNodeName === undefined
+    ? current && /^\p{Lu}\p{L}+(?: +\p{L}+)*$/u.test(current) ? current : undefined
+    : processor.currentNodeName?.trim();
+  const step = label && !/^(?:[a-f\d-]{32,}|(?=.*\d)[a-f\d-]{8,})$/i.test(label)
+    ? label : undefined;
+  const writable = Boolean(queue && members && !queueError && !busy && !offline && onChange);
+  const ids = active?.map(m => m.id) ?? [];
+  const controlOrigin = useRef(false);
+  const drag = useRef<{ source: MoveSource; snapshot: ProjectOverviewSnapshot }>();
+  const [marker, setMarker] = useState<string>();
+  const position = result?.specId ? ids.indexOf(result.specId) : -1;
+
+  const pane = useRef<HTMLDivElement>(null);
+  const focused = useRef<{ button: HTMLButtonElement; order: string[]; id: string }>();
+  useEffect(() => {
+    const previous = focused.current;
+    if (!previous || previous.button.isConnected) return;
+    focused.current = undefined;
+    if (document.activeElement !== document.body || !pane.current) return;
+    const { order, id } = previous;
+    const index = order.indexOf(id);
+    const nearest = [...order.slice(index + 1), ...order.slice(0, index).reverse()]
+      .find(key => ids.includes(key));
+    const row = pane.current.querySelector(`[data-position="${ids.indexOf(nearest ?? "")}"]`);
+    const target = row?.querySelector<HTMLButtonElement>('button[aria-disabled="false"]') ??
+      row?.querySelector("button") ?? pane.current.querySelector("h2");
+    if (target) {
+      if (target.tagName === "H2") target.tabIndex = -1;
+      target.focus();
+    }
+  }, [members]);
+
+  const moveFocus = useRef<HTMLButtonElement>();
+  useEffect(() => {
+    const button = moveFocus.current;
+    if (!button || busy) return;
+    moveFocus.current = undefined;
+    if (document.activeElement !== button) return;
+    button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    if (button.getAttribute("aria-disabled") === "true") {
+      button.parentElement?.querySelector<HTMLButtonElement>('button[data-move][aria-disabled="false"]')?.focus();
+    }
+  }, [busy, members]);
+
+  function submit(source: MoveSource, gap: number) {
+    if (!writable) return;
+    const intent = dropIntent(active ?? [], source, gap, rawIds);
+    if (intent) onChange?.({ ...intent, projectHash, queueId: queue.id, requestId: crypto.randomUUID() });
+  }
+
+  function clear() {
+    drag.current = undefined;
+    setMarker(undefined);
+  }
+
+  function draggable(source: MoveSource, enabled: boolean) {
+    return {
+      draggable: enabled,
+      onPointerDown(event: React.PointerEvent) {
+        controlOrigin.current = !!(event.target as Element).closest("button");
+      },
+      onDragStart(event: DragEvent) {
+        if (!enabled || controlOrigin.current) return event.preventDefault();
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("application/x-canopy-spec", source.specId);
+        drag.current = { source, snapshot: overview };
+      },
+      onDragEnd: clear,
+    };
+  }
+
+  function target(event: DragEvent, drop = false) {
+    const current = drag.current;
+    if (!writable || current?.snapshot !== overview) return clear();
+    const cards = Array.from(event.currentTarget.querySelectorAll("[data-position]"),
+      card => card.getBoundingClientRect());
+    const { gap, marker } = queueDropTarget(event.clientX, cards);
+    if (drop) clear();
+    if (!dropIntent(active ?? [], current.source, gap, rawIds)) {
+      setMarker(undefined);
+      return;
+    }
+    event.preventDefault();
+    if (drop) {
+      submit(current.source, gap);
+    } else {
+      setMarker(marker);
+    }
+  }
+
+  useEffect(() => {
+    clear();
+  }, [overview, writable]);
+
+  return <div className="ops-board">
+    <div className="ops-target" ref={pane}
+      onFocus={event => {
+        const button = event.target;
+        if (!(button instanceof HTMLButtonElement)) return;
+        const id = button.closest<HTMLElement>("[data-member]")?.dataset.member;
+        if (id) focused.current = { button, id, order: rawIds };
+      }}
+      onBlur={event => {
+        if (event.relatedTarget || event.target.isConnected) focused.current = undefined;
+      }}>
+      <SectionCard title="Queue" action={<div className="ops-controls">
+        {processor ? <>
+          <span className="ops-name" title={[processor.name, step, processor.blocker].filter(Boolean).join(" · ")}>
+            {processor.name}
+          </span>
+          <StatusPill status={effectiveGraphStatus(processor.status, processor.blocked)}/>
+        </> : <span>{overview.graphsUnavailable ? "Graphs unavailable" : !graphs.length ?
+          "No graphs · No graph bound to this queue" : "No graph bound to this queue"}</span>}
+        {(["start", "stop"] as const).map(action => {
+          const label = action === "start" ? "Start queue" : "Stop queue";
+          const disabled = !processor || !queue || !!queueError || offline || busy || !onChange ||
+            processorBusy(processor) !== (action === "stop");
+          return <button key={action} className="ops-icon" title={label} aria-label={label}
+            aria-disabled={disabled} onClick={() => {
+              if (disabled || !processor) return;
+              onChange?.({ projectHash, queueId: queue.id, requestId: crypto.randomUUID(),
+                action, graphId: processor.id, preferredId });
+            }}><Icon name={action}/></button>;
+        })}
+      </div>}>
+        <div className="queue-notices">
+          {offline && <div role="alert">Canopy daemon unreachable. Use Refresh to retry.
+            {members && " Showing stale membership."}</div>}
+          {!offline && queueError && <div role="alert">{queueError}. {members && "Showing stale membership."} Refresh to retry.</div>}
+          {!queueError && !offline && !queue && <p>No queue bound</p>}
+          {result?.action === "remove" && result.error && <div role="alert">
+            Could not remove {active?.[position]?.name ?? result.specId} from queue. {result.error}
+          </div>}
+          <div role="status">{overview.clearingId ? "Clearing finished…" : busy ? "Updating queue…" :
+            !result?.error && !queueError && position >= 0 &&
+            `${active?.[position].name} at position ${position + 1}`}</div>
+        </div>
+        {active && <div className="queue-strip"
+          onDragOver={event => target(event)}
+          onDragLeave={event => {
+            if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+              setMarker(undefined);
+            }
+          }} onDrop={event => target(event, true)}>
+          {!active.length && !queueError && !offline && <p className={marker === "end" ? "insert-end" : ""}>
+            Queue empty. Choose Add beside a backlog spec.
+          </p>}
+          <ol aria-label="Queue" aria-busy={busy}>
+            {active.map((member, i) => {
+              const source = { action: "move", specId: member.id } as const;
+              const node = i === 0 && member.status === "running" && step;
+              const removeLabel = `Remove ${member.name} from queue`;
+              const reason = queueRemovalBlockReason(overview, member.id);
+              const removeDisabled = !writable || !!reason;
+              const insertion = marker === "end" && i === active.length - 1 ? "insert-end"
+                : marker === i + "before" ? "insert-before"
+                : marker === i + "after" ? "insert-after" : undefined;
+              return <li key={member.id} data-member={member.id} data-position={i} {...draggable(source, writable && member.status === "pending")}
+                className={insertion}>
+                {i > 0 && <span className="queue-link" aria-hidden="true"/>}
+                <div className="queue-meta">
+                  <code className="ops-name">{codes.get(member.id)?.trim() || member.id.slice(0, 8)}</code>
+                  <StatusPill status={member.status}>
+                    {member.status === "running"
+                      ? (processor?.status === "paused" ? "Paused" : "Working")
+                      : member.status === "pending" ? "Waiting" : member.status}
+                  </StatusPill>
+                </div>
+                {node && <span className="ops-name queue-node" title={node}>{node}</span>}
+                <div className="queue-actions">
+                  {["Left", "Right"].map((direction, d) => {
+                    const gap = d ? i + 2 : i - 1;
+                    const disabled = !writable || !canMoveToGap(active, i, gap);
+                    const label = `Move ${member.name} ${direction}`;
+                    const neighbor = active[d ? i + 1 : i - 1];
+                    const title = member.status === "running" ? "Running specs cannot be reordered"
+                      : member.status !== "pending" ? "Only pending specs can be reordered"
+                      : neighbor?.status === "running" ? "Cannot move past a running spec"
+                      : neighbor && neighbor.status !== "pending" ? "Only pending specs can be reordered"
+                      : !neighbor ? `Already at the ${d ? "end" : "start"} of the queue` : label;
+                    return <button data-move key={direction} className="ops-icon"
+                      title={title} aria-label={label} aria-disabled={disabled}
+                      onClick={event => {
+                        if (disabled) return;
+                        moveFocus.current = event.currentTarget;
+                        submit(source, gap);
+                      }}><Icon name={d ? "right" : "left"}/></button>;
+                  })}
+                  <button type="button" className="ops-icon" title={reason ?? removeLabel}
+                    aria-label={removeLabel} aria-disabled={removeDisabled}
+                    aria-describedby={reason ? "queue-remove-reason" : undefined}
+                    onClick={() => {
+                      if (removeDisabled) return;
+                      onChange?.({ action: "remove", projectHash, queueId: queue.id, specId: member.id,
+                        expected: rawIds, requestId: crypto.randomUUID() });
+                    }}><Icon name="remove"/></button>
+                </div>
+                {reason && <span hidden id="queue-remove-reason">{reason}</span>}
+              </li>;
+            })}
+          </ol>
+        </div>}
+        <div className="queue-notices">
+          {overview.removalFailures?.map(({ id, error, attempt }) => {
+            const member = members?.find(m => m.id === id && isTerminalSpec(m.status));
+            return member && <div key={id} data-member={id} className="ops-failure">
+              <div role="alert" key={attempt}>{member.name} · Finished — remove failed. {error}</div>
+              <button className="ops-icon" title={`Retry removal of ${member.name}`} aria-label={`Retry removal of ${member.name}`}
+                aria-disabled={!writable || !onRetry} onClick={() => {
+                  if (writable) onRetry?.({ projectHash, queueId: queue.id, specId: id });
+                }}><Icon name="retry"/></button>
+            </div>;
+          })}
+        </div>
+      </SectionCard>
+    </div>
+    {backlog}
+  </div>;
+}
+
+const paths = {
+  left: "M20 12H4m7-7-7 7 7 7",
+  right: "M4 12h16m-7-7 7 7-7 7",
+  remove: "M6 6l12 12M18 6 6 18",
+  retry: "M4 10a8 8 0 1 1 1 7M4 4v6h6",
+  start: "M6 4v16l13-8Z",
+  stop: "M8 5v14M16 5v14",
+};
+
+function Icon({ name }: { name: keyof typeof paths }) {
+  return <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round">
+    <path d={paths[name]}/>
+  </svg>;
+}

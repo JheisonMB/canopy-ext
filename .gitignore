@@ -1,0 +1,19 @@
+node_modules/
+dist/
+*.vsix
+.vscode-test/
+*.log
+.DS_Store
+coverage/
+*.tsbuildinfo
+webview-ui/dist/
+
+# Local editor prompts, agent state and credentials
+/.vscode/settings.json
+/.agents/
+/.aws/
+/.codex/
+.env
+.env.*
+!.env.example
+daemon.token

@@ -1,0 +1,510 @@
+import { BacklogTab } from "./BacklogTab";
+import { GraphTab } from "./GraphTab";
+import { PanelView } from "../PanelView";
+import { retainConfirmed } from "../../App";
+import { describe, expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { ProjectOverviewSnapshot } from "@shared/protocol";
+import { OpsBoard, queueDropTarget } from "./OpsBoard";
+
+type BoardProps = Omit<React.ComponentProps<typeof OpsBoard>, "backlog"> &
+  Pick<React.ComponentProps<typeof BacklogTab>, "selectedSpecId" | "detail" | "loading">;
+
+function Board({ selectedSpecId, detail, loading, ...props }: BoardProps) {
+  return <OpsBoard {...props} backlog={
+    <BacklogTab update={props.update} embedded overview={props.overview} selectedSpecId={selectedSpecId} detail={detail}
+      loading={loading} sort={null} onSort={() => {}} onOpenSpec={() => {}} />
+  } />;
+}
+
+function overviewWithGraph(
+  graph: ProjectOverviewSnapshot["graphs"][number],
+): ProjectOverviewSnapshot {
+  return {
+    projectHash: "hash",
+    name: "canopy-ext",
+    path: "/tmp/workspace",
+    status: "active",
+    daemonLabel: "ok",
+    callout: graph.blocked
+      ? `Graph ${graph.name} is blocked${graph.blocker ? `: ${graph.blocker}` : "."}`
+      : undefined,
+    counts: { active: 1, queued: 0, done: 0, failed: 0, skipped: 0, total: 1 },
+    specs: [],
+    specsByScope: [],
+    graphs: [{ queueId: "q", ...graph }],
+    queues: [{ id: "q", name: "Primary" }],
+    activity: [],
+    signals: [],
+    updatedAt: 1,
+  };
+}
+
+describe("OpsBoard graph status", () => {
+  it("shows blocked as primary status when running and blocked", () => {
+    const html = renderToStaticMarkup(
+      <Board
+        overview={overviewWithGraph({
+          id: "g1",
+          name: "Feature to VSIX",
+          status: "running",
+          blocked: true,
+          blocker: "need human",
+        })}
+      />,
+    );
+    expect(html).toContain("status-blocked");
+    expect(html).toMatch(/status-blocked[^>]*>blocked</);
+    expect(html).not.toMatch(/status-running[^>]*>running</);
+    expect(html).toContain("need human");
+  });
+
+  it("shows running again when blocked clears", () => {
+    const html = renderToStaticMarkup(
+      <Board
+        overview={overviewWithGraph({
+          id: "g1",
+          name: "Feature to VSIX",
+          status: "running",
+          blocked: false,
+        })}
+      />,
+    );
+    expect(html).toMatch(/status-running[^>]*>running</);
+    expect(html).not.toContain("status-blocked");
+  });
+});
+
+describe("Queue member labels", () => {
+  function render(overview: ProjectOverviewSnapshot, preferredId?: string) {
+    overview.members = [
+      { id: "head", name: "First", status: "running" },
+      { id: "next", name: "Second", status: "pending" },
+    ];
+    const html = renderToStaticMarkup(<Board overview={overview} preferredId={preferredId} />);
+    const queue = html.split("<h2>Queue</h2>")[1];
+    const list = queueList(html);
+    const head = list.split('data-member="head"')[1].split("</li>")[0];
+    const next = list.split('data-member="next"')[1].split("</li>")[0];
+    expect(next).toMatch(/status-pending[^>]*>Waiting</);
+    return { head, processor: queue.split("<li")[0] };
+  }
+
+  it.each([
+    ["paused", false, "Paused"],
+    ["running", false, "Working"],
+    ["paused", true, "Paused"],
+    ["running", true, "Working"],
+  ] as const)("shows %s with blocked=%s as %s on the head", (status, blocked, label) => {
+    const { head, processor } = render(overviewWithGraph({ id: "g", name: "Build", status, blocked }));
+    expect(head).toMatch(new RegExp(`status-running[^>]*>${label}<`));
+    expect(head).not.toContain(label === "Paused" ? "Working" : "Paused");
+    const primary = blocked ? "blocked" : status;
+    expect(processor).toMatch(new RegExp(`status-${primary}[^>]*>${primary}<`));
+  });
+
+  it("keeps Working without a bound processor", () => {
+    const overview = overviewWithGraph({ id: "g", name: "Build", status: "paused", blocked: false, queueId: "other" });
+    expect(render(overview).head).toContain(">Working<");
+    overview.graphs = [];
+    expect(render(overview).head).toContain(">Working<");
+  });
+
+  it("follows the preferred processor when graphs share a queue", () => {
+    const overview = overviewWithGraph({ id: "a", name: "A", status: "running", blocked: false });
+    overview.graphs.push({ id: "b", name: "B", status: "paused", blocked: false, queueId: "q" });
+    expect(render(overview, "b").head).toContain(">Paused<");
+    expect(render(overview, "a").head).toContain(">Working<");
+  });
+});
+
+it("opens Dashboard with Backlog and Queue only — no Graphs UI", () => {
+  const overview = overviewWithGraph({ id: "g", name: "Build", status: "running",
+    blocked: true, currentNode: "Compile", queueName: "Primary" });
+  overview.specs = ["skipped", "failed", "completed", "custom", "pending", "queued", "running"]
+    .map((status, i) => ({ id: String(i), name: "Spec" + i, status, code: "Same", graphId: "g" }));
+  overview.queues = [{ id: "q", name: "Primary" }];
+  overview.members = [{ id: "4", name: "Spec4", status: "pending" }];
+  const html = renderToStaticMarkup(<PanelView overview={overview} />);
+  expect(html).toMatch(/aria-current="page"[^>]*>\s*Dashboard/);
+  expect(html.match(/<h2[^>]*>.*?<\/h2>/g)).toEqual(["<h2>Queue</h2>", '<h2 tabindex="-1">Backlog</h2>']);
+  const backlog = html.split('<h2 tabindex="-1">Backlog</h2>')[1];
+  expect(html).toMatch(/queue-strip.*<h2[^>]*>Backlog.*<table/);
+  expect(backlog).toMatch(/<tbody>.*Spec0.*Spec1.*Spec3.*Spec4.*Spec5.*Spec6/);
+  expect(backlog).not.toMatch(/Spec2|matching specs|type="search"|All statuses|All scopes/);
+  expect(backlog.match(/Add Same to queue/g)).toHaveLength(6);
+  expect(backlog.match(/aria-label="Sort by /g)).toHaveLength(2);
+  expect(backlog).not.toMatch(/<h3|<details|<select|ops-icon|draggable|Re-queue|Queued \/ pending|<strong>Queue/);
+  expect(html).toContain("Compile");
+  expect(html).not.toContain("Run progress");
+  expect(html).not.toContain("Project graph");
+  expect(html).not.toContain("graph-tab");
+  expect(html).not.toMatch(/Node runs|dag-viewport|attempt-details|Conversation|Primary/);
+  expect(html).not.toContain("kpi");
+  expect(html).toContain("· Queue");
+  expect(html).not.toContain("<strong>Primary</strong>");
+  expect(html).not.toMatch(/queue <code>Primary<\/code>/);
+  expect(html).toContain('aria-label="Start queue"');
+  expect(html).toContain('aria-label="Stop queue"');
+  expect(html).toContain("Spec4");
+});
+
+it("distinguishes empty, unavailable, offline and unbound states", () => {
+  const overview = overviewWithGraph({ id: "g", name: "Build", status: "idle", blocked: false });
+  overview.graphs = [];
+  overview.queues = [];
+  const render = () => renderToStaticMarkup(<Board overview={overview} />);
+  expect(render()).toContain("No non-completed specs.");
+  overview.specsUnavailable = true;
+  expect(render()).toContain("Backlog unavailable");
+  overview.specsUnavailable = false;
+  expect(render()).toMatch(/No graphs.*No queue bound/);
+  overview.queues = [{ id: "q", name: "Primary" }];
+  overview.members = [];
+  expect(render()).toContain("Queue empty");
+  overview.graphsUnavailable = true;
+  overview.queueError = "Unavailable";
+  expect(render()).toMatch(/Graphs unavailable.*Unavailable/);
+  expect(render()).not.toContain("Queue empty");
+  overview.status = "offline";
+  expect(render()).toContain("Canopy daemon unreachable");
+});
+
+it("keeps confirmed order during writes, refusal and failed refresh, scoped to queue", () => {
+  const overview = overviewWithGraph({ id: "g", name: "Build", status: "idle", blocked: false });
+  overview.queues = [{ id: "q", name: "Primary" }];
+  overview.members = ["First", "Second"].map(name => ({ id: name, name, status: "pending" }));
+  const update = { queueId: "q", projectHash: "hash", specId: "Second", requestId: "1", pending: true };
+  const render = (snapshot: ProjectOverviewSnapshot, error?: string) =>
+    renderToStaticMarkup(<Board overview={snapshot} onChange={() => {}}
+      update={{ ...update, pending: !error, error }} />);
+  expect(render(overview)).toMatch(/Updating queue.*aria-busy="true".*>First<.*>Second</);
+  expect(render(overview)).not.toContain('aria-disabled="false"');
+  const refused = render(overview, "Refused");
+  expect(refused).toMatch(/aria-busy="false".*>First<.*>Second</);
+  expect(refused).not.toMatch(/Refused|role="alert"|Updating queue|at position/);
+  expect(renderToStaticMarkup(<Board overview={overview} update={{ ...update, pending: false }} />))
+    .toContain("Second at position 2");
+  const failed = { ...overview, members: undefined, queueError: "Read failed" };
+  const stale = retainConfirmed(overview, failed);
+  expect(render(stale, "Refused")).not.toContain("Refused");
+  expect(render(stale, "Refused")).toMatch(/role="alert".*Read failed.*stale membership.*>First<.*>Second</);
+  expect(render(stale, "Refused")).not.toContain('aria-disabled="false"');
+  expect(retainConfirmed(overview, { ...failed, queues: [{ id: "other", name: "Other" }] }).members).toBeUndefined();
+});
+
+it("hides completed specs without mutating the snapshot", () => {
+  const overview = overviewWithGraph({ id: "1", name: "Alpha", status: "idle", blocked: false });
+  overview.graphs.push({ id: "2", name: "Zulu", status: "running", blocked: false },
+    { id: "3", name: "Beta", status: "idle", blocked: true });
+  overview.specs = [{ id: "a", name: "Active", status: "pending" }, { id: "f", name: "Finished", status: "completed" }];
+  const html = renderToStaticMarkup(<Board overview={overview} />);
+  expect(html).toContain("Expand Active");
+  expect(html).not.toContain("Finished");
+  expect(overview.specs).toHaveLength(2);
+  const empty = renderToStaticMarkup(<Board overview={{ ...overview, specs: overview.specs.slice(1) }} />);
+  expect(empty).toContain("No non-completed specs.");
+  expect(empty).not.toMatch(/filter|<table/);
+  expect(html).not.toContain("Add Finished");
+  expect(html).not.toMatch(/<details|<select/);
+  expect(overview.graphs[0].name).toBe("Alpha");
+});
+
+it("keeps failed members outside the list and exposes a refusal with named retry", () => {
+  const overview = overviewWithGraph({ id: "g", name: "Build", status: "idle", blocked: false });
+  overview.queues = [{ id: "q", name: "Primary" }];
+  overview.members = ["First", "Finished", "Last"].map((name, i) =>
+    ({ id: name, name, status: i === 1 ? "failed" : "pending" }));
+  const render = () => renderToStaticMarkup(<Board overview={overview} onChange={() => {}}
+    onRetry={() => {}} />);
+  overview.clearingId = "Finished";
+  expect(render()).toContain("Clearing finished…");
+  overview.clearingId = undefined;
+  overview.removalFailures = [{ id: "Finished", error: "denied", attempt: 1 }];
+  const html = render();
+  expect(html).toMatch(/>First<.*>Last<.*<\/ol>.*role="alert".*Finished — remove failed.*denied.*Retry removal of Finished/);
+  expect(html).not.toContain("Move Finished");
+});
+
+it.each(["idle", "running", "blocked", "pause_pending", "queued"])("gates named icon controls for %s", status => {
+  const overview = overviewWithGraph({ id: "g", name: "Build", status, blocked: false });
+  overview.members = [];
+  overview.specs = [{ id: "s", name: "Task", status: "pending" }];
+  const render = () => renderToStaticMarkup(<Board overview={overview} onChange={() => {}} />);
+  const html = render();
+  expect(html).toContain(`aria-label="Start queue" aria-disabled="${status !== "idle"}"><svg`);
+  expect(html).toContain(`aria-label="Stop queue" aria-disabled="${status === "idle"}"><svg`);
+  expect(html).not.toContain('aria-label="Add Task"');
+  overview.graphs = [];
+  expect(render()).toMatch(/No graph bound.*<h2[^>]*>Backlog.*Expand Task/);
+  expect(render()).not.toContain("<option");
+});
+
+it("FIX-18: Queue StatusPill keeps completed/paused/blocked labels (never coerce to failed)", () => {
+  const overview = overviewWithGraph({ id: "g", name: "Build", status: "completed", blocked: false });
+  overview.members = [{ id: "w", name: "Waiter", status: "pending" }];
+  const render = () => renderToStaticMarkup(<Board overview={overview} onChange={() => {}} />);
+  expect(render()).toMatch(/pill status-completed[^>]*>completed</);
+  expect(render()).not.toMatch(/<h2>Queue[\s\S]*status-failed[^>]*>failed</);
+  expect(render()).toContain('aria-label="Start queue" aria-disabled="false"');
+  overview.graphs[0].status = "paused";
+  expect(render()).toMatch(/pill status-paused[^>]*>paused</);
+  overview.graphs[0].blocked = true;
+  expect(render()).toMatch(/pill status-blocked[^>]*>blocked</);
+  expect(render()).not.toMatch(/pill status-blocked[^>]*>failed</);
+});
+
+it("resolves exact bindings, honors the preferred processor and falls back when a graph disappears", () => {
+  const overview = overviewWithGraph({ id: "g", name: "Build", status: "idle", blocked: false });
+  overview.graphs.push({ id: "b", name: "Check", status: "running", queueId: "q", blocked: false });
+  overview.specs = [{ id: "s", name: "Task", status: "pending" }];
+  const render = () => renderToStaticMarkup(<Board overview={overview} preferredId="g"
+    onChange={() => {}}/>);
+  expect(render()).toMatch(/<h2>Queue.*Build.*Start queue" aria-disabled="false".*<h2[^>]*>Backlog.*Expand Task/);
+  overview.graphs.shift();
+  expect(render()).toMatch(/<h2>Queue.*Check.*Stop queue" aria-disabled="false".*<h2[^>]*>Backlog.*Expand Task/);
+  overview.graphs[0].queueId = undefined;
+  overview.graphs[0].queueName = "Primary";
+  expect(render()).toMatch(/No graph bound.*Start queue" aria-disabled="true".*Stop queue" aria-disabled="true"/);
+});
+
+it("distinguishes unbound progress from offline and unavailable graphs", () => {
+  const overview = overviewWithGraph({ id: "g", name: "Other", status: "running", blocked: false, queueId: "other" });
+  const progress = () => renderToStaticMarkup(<GraphTab overview={overview} />).split("Run progress").pop();
+  expect(progress()).toContain("Other · running");
+  overview.graphsUnavailable = true;
+  expect(progress()).toContain('role="alert" title="Graphs unavailable"');
+  overview.status = "offline";
+  expect(progress()).toContain('role="alert" title="Offline"');
+});
+
+describe("OpsBoard queue reordering", () => {
+  function render(statuses: string[]) {
+    const overview = overviewWithGraph({ id: "g", name: "Graph", status: "running", blocked: false });
+    overview.members = statuses.map((status, i) => ({ id: String(i), name: `Spec${i}`, status }));
+    return renderToStaticMarkup(<Board overview={overview} onChange={() => {}} />);
+  }
+
+  it("allows only the pending swap below a running head", () => {
+    const html = render(["running", "pending", "pending"]);
+    expect(html).toContain('title="Running specs cannot be reordered"');
+    expect(html).toContain('title="Cannot move past a running spec"');
+    expect(html).toContain('data-position="0" draggable="false"');
+    expect(html).toContain('data-position="1" draggable="true"');
+    expect(html).toContain('data-position="2" draggable="true"');
+    expect([...html.matchAll(/aria-label="Move Spec\d (?:Left|Right)" aria-disabled="(true|false)"/g)]
+      .map(match => match[1])).toEqual(["true", "true", "true", "false", "false", "true"]);
+  });
+
+  it.each(["running", "paused"])("locks both sides of an interior %s member", status => {
+    const html = render(["pending", status, "pending"]);
+    expect(html).toContain('data-position="1" draggable="false"');
+    for (const move of ["0 Right", "1 Left", "1 Right", "2 Left"]) {
+      expect(html).toContain(`aria-label="Move Spec${move}" aria-disabled="true"`);
+    }
+  });
+});
+
+it("lists skipped and failed specs without completed specs and excludes failures from queue cards", () => {
+  const overview = overviewWithGraph({ id: "g", name: "Build", status: "idle", blocked: false });
+  overview.specs = [
+    { id: "s", name: "Deferred", code: "FIX-4", status: "skipped" },
+    { id: "c", name: "Complete", status: "completed" },
+    { id: "f", name: "Broken", status: "failed" },
+  ];
+  const render = () => renderToStaticMarkup(<Board overview={overview} onChange={() => {}} />);
+  overview.members = [...overview.specs];
+  const html = render();
+  expect(html).toMatch(/<tbody>.*Deferred.*Broken/);
+  expect(html).not.toContain("Complete");
+  expect(html).toContain('aria-label="Add Broken to queue" aria-disabled="true"');
+  expect(queueList(html)).not.toContain("Broken");
+  expect(html).not.toMatch(/ops-failed|Re-queue Broken|Graph for Broken|<details/);
+  overview.status = "offline";
+  expect(render()).toContain("Backlog unavailable");
+});
+
+describe("operator removal", () => {
+  function queue(status: string) {
+    const overview = overviewWithGraph({ id: "g", name: "Build", status, blocked: false });
+    overview.members = ["A", "B", "C"].map(id => ({ id, name: id, status: "pending" }));
+    overview.specs = [...overview.members];
+    return overview;
+  }
+
+  it.each(["running", "blocked", "pausing", "pause_pending"])("protects only the active head while %s", status => {
+    const overview = queue(status);
+    overview.members!.unshift({ id: "done", name: "Done", status: "completed" });
+    overview.graphs.push({ id: "other", name: "Other", status: "idle", blocked: false, queueId: "q" });
+    const html = renderToStaticMarkup(<Board overview={overview} preferredId="other" onChange={() => {}} />);
+    expect(html).not.toContain("Remove Done from queue");
+    expect(html).toContain('title="Stop the queue before removing the first item" aria-label="Remove A from queue" aria-disabled="true"');
+    for (const id of ["B", "C"]) {
+      expect(html).toContain(`aria-label="Remove ${id} from queue" aria-disabled="false"`);
+    }
+  });
+
+  it.each(["idle", "paused"])("allows all removals when %s and retains the backlog disclosure on refresh", status => {
+    const overview = queue(status);
+    const render = () => renderToStaticMarkup(<Board overview={overview} onChange={() => {}} />);
+    expect(render().match(/aria-label="Remove [ABC] from queue" aria-disabled="false"/g)).toHaveLength(3);
+    overview.members!.splice(1, 1);
+    const html = render();
+    expect(html).toMatch(/>A<.*>C</);
+    expect(html).not.toContain("Remove B from queue");
+    expect(html).toContain('aria-label="Expand B"');
+  });
+
+  it("keeps the refused row available for retry and clears the alert while pending", () => {
+    const overview = queue("running");
+    const render = (pending: boolean) => renderToStaticMarkup(<Board overview={overview} onChange={() => {}}
+      update={{ projectHash: "hash", queueId: "q", requestId: "r", action: "remove", specId: "B",
+        pending, error: pending ? undefined : "denied" }} />);
+    expect(render(false).match(/role="alert"/g)).toHaveLength(1);
+    expect(render(false)).toMatch(/Could not remove B from queue\. denied.*Remove B from queue" aria-disabled="false"/);
+    expect(render(true)).not.toContain("denied");
+    expect(render(true)).toMatch(/Updating queue.*Remove B from queue" aria-disabled="true".*Move C Left" aria-disabled="true"/);
+  });
+});
+
+it("keeps five views and reports missing execution graphs without falling back to the queue", () => {
+  const overview = overviewWithGraph({ id: "g", name: "Build", status: "idle", blocked: false });
+  overview.graphs.push({ id: "other", name: "Other", status: "running", blocked: false });
+  const html = renderToStaticMarkup(<PanelView overview={overview} />);
+  expect([...html.matchAll(/id="workspace-([^"]+)"/g)].map(m => m[1])).toEqual([
+    "dashboard", "backlog", "graph", "knowledge", "events",
+  ]);
+  const focus = { projectHash: "hash", graphId: "other", executionId: "old", attemptIds: ["a"] };
+  const render = () => renderToStaticMarkup(<GraphTab overview={overview} focus={focus} />);
+  expect(render()).toContain("Other · Pinned · old");
+  expect(render()).toContain("Return to live processor");
+  focus.executionId = "";
+  expect(render()).toContain("Other · Execution unknown");
+  expect(render()).not.toContain("Pinned · old");
+  focus.projectHash = "different";
+  expect(render()).not.toContain("Return to live processor");
+  focus.projectHash = "hash";
+  overview.graphs.pop();
+  expect(render()).toContain("Graph unavailable · other");
+  expect(render()).not.toContain("Build · Pinned");
+  expect(render()).toMatch(/Return to live processor.*Retry.*role="alert"/);
+  overview.status = "offline";
+  expect(render()).toContain('role="alert" title="Offline"');
+  expect(render()).not.toContain("Loading run progress");
+});
+
+it("orders all graphs and selects the processor independently of row defaults", () => {
+  const overview = overviewWithGraph({ id: "idle", name: "Build", status: "idle", blocked: false });
+  overview.graphs.push({ id: "live", name: "Other", status: "running", blocked: false });
+  const render = (graphId?: string) => renderToStaticMarkup(<GraphTab overview={overview} graphId={graphId} />);
+  expect(render()).toMatch(/Project graph.*value="live".*value="idle" selected.*Run progress.*Build/);
+  expect(render("live")).toMatch(/value="live" selected.*Run progress.*Other/);
+  expect(render("gone")).toContain("Graph unavailable · gone");
+  overview.graphs = [];
+  expect(render()).toContain("No project graphs");
+});
+
+it("renders an expanded pending spec with loading and retry states inside Backlog", () => {
+  const overview = overviewWithGraph({ id: "g", name: "Build", status: "idle", blocked: false });
+  overview.specs = [{ id: "s", name: "Pending task", status: "pending" }];
+  const render = (loading: boolean) => renderToStaticMarkup(
+    <Board overview={overview} selectedSpecId="s" loading={loading} />);
+  expect(render(true)).toMatch(/<tbody>.*aria-expanded="true".*Pending task.*Loading spec/);
+  expect(render(false)).toMatch(/Spec unavailable.*Retry/);
+  expect(render(false)).not.toContain("Run progress");
+});
+
+it("offers one graph picker and both actions inside the failed spec reader", () => {
+  const overview = overviewWithGraph({ id: "a", name: "Alpha", status: "idle", blocked: false });
+  overview.graphs.push({ id: "b", name: "Beta", status: "idle", blocked: false, queueId: "q" });
+  overview.members = [];
+  const spec = { id: "s", name: "Broken", status: "failed" };
+  overview.specs = [spec];
+  const detail = { ...spec, description: "", sections: [], notes: [],
+    projectGraphs: overview.graphs.map(g => ({ ...g, busy: false })) };
+  const html = renderToStaticMarkup(<Board overview={overview} selectedSpecId="s" detail={detail}
+    onChange={() => {}} />);
+  expect(html.match(/<select/g)).toHaveLength(1);
+  expect(html).toMatch(/role="region".*<select.*Alpha.*Beta.*Run now.*Add to queue/);
+  expect(html).not.toContain("Re-queue Broken");
+});
+
+it.each([["pending", "Waiting"], ["running", "Working"]])("shows a requeued %s member in the active Queue", (status, label) => {
+  const overview = overviewWithGraph({ id: "g", name: "Build", status: "running", blocked: false });
+  overview.specs = [{ id: "f", name: "Broken", status: "failed" }];
+  overview.members = [{ ...overview.specs[0], status }];
+  const html = renderToStaticMarkup(<Board overview={overview} onChange={() => {}} />);
+  expect(html).not.toContain("Re-queue Broken");
+  expect(html.split("<ol ")[1].split("</ol>")[0]).toContain(">f<");
+  expect(html.split("<ol ")[1].split("</ol>")[0]).toContain(`>${label}<`);
+});
+
+function queueList(html: string) {
+  expect(html).toContain('<ol aria-label="Queue"');
+  return html.split("<ol ")[1].split("</ol>")[0];
+}
+
+it("links active cards in membership order with codes and the preferred running head node", () => {
+  const overview = overviewWithGraph({ id: "a", name: "A", status: "running", currentNode: "Compile", blocked: false });
+  overview.graphs.push({ id: "b", name: "B", queueId: "q", status: "paused", currentNode: "Review", blocked: false });
+  const head = { id: "head", name: "First", status: "running" };
+  const next = { id: "123456789", name: "Second", status: "pending" };
+  overview.members = [{ id: "f", name: "Failed spec", status: "failed" }, head, next];
+  overview.specs = [next, { ...head, code: "FIX-8" }];
+  const render = (preferredId = "b") => queueList(renderToStaticMarkup(<Board overview={overview} preferredId={preferredId}/>));
+  const list = render();
+  expect(list.match(/<li /g)).toHaveLength(2);
+  expect(list).not.toMatch(/Failed spec|Compile/);
+  expect(list).toMatch(/>FIX-8<.*>Paused<.*>Review<.*<\/li>.*queue-link" aria-hidden="true".*>12345678</);
+  expect(list).not.toMatch(/\d+\. (First|Second)|>(First|Second)</);
+  expect(list.match(/queue-node/g)).toHaveLength(1);
+  expect(render("a")).toMatch(/>Working<.*>Compile</);
+  overview.graphs[1].currentNode = " ";
+  expect(render()).not.toContain("queue-node");
+  overview.members = [next, head];
+  expect(render("a")).not.toContain("queue-node");
+  overview.members = [];
+  expect(render()).not.toContain("<li");
+});
+
+it("uses scrolled viewport midpoints, connector gaps and trailing space", () => {
+  const cards = [{ left: -60, width: 100 }, { left: 60, width: 100 }];
+  expect(queueDropTarget(0, cards)).toEqual({ gap: 1, marker: "0after" });
+  for (const x of [41, 59, 109]) expect(queueDropTarget(x, cards)).toEqual({ gap: 1, marker: "1before" });
+  expect(queueDropTarget(110, cards)).toEqual({ gap: 2, marker: "1after" });
+  expect(queueDropTarget(200, cards)).toEqual({ gap: 2, marker: "end" });
+  expect(queueDropTarget(20, [])).toEqual({ gap: 0, marker: "end" });
+});
+
+it("keeps stale cards read-only offline and omits the node for a missing processor", () => {
+  const overview = overviewWithGraph({ id: "g", name: "Build", status: "running", blocked: false,
+    queueId: "other", currentNode: "Compile" });
+  overview.status = "offline";
+  overview.members = ["running", "pending", "pending"].map((status, i) => ({ id: String(i), name: "Spec" + i, status }));
+  const html = renderToStaticMarkup(<Board overview={overview} onChange={() => {}}/>);
+  expect(html).toMatch(/role="alert".*Refresh.*stale membership/);
+  const list = queueList(html);
+  expect(list).toMatch(/Working.*Waiting.*Waiting/);
+  expect(list).not.toMatch(/queue-node|Compile|draggable="true"|aria-disabled="false"/);
+});
+
+it("uses the resolved step in the running card and tooltip and hides unresolved IDs", () => {
+  const id = "22222222-2222-4222-8222-222222222222";
+  const overview = overviewWithGraph({ id: "g", name: "Build", status: "running",
+    currentNode: id, currentNodeName: "Implement", blocked: false });
+  overview.members = [{ id: "s", name: "First", status: "running" }];
+  overview.specs = [{ ...overview.members[0], code: "FIX-8" }];
+  const render = () => renderToStaticMarkup(<Board overview={overview} />);
+  const html = render();
+  expect(html).toContain('title="Build · Implement"');
+  expect(html).not.toContain(id);
+  expect(queueList(html)).toMatch(/>FIX-8<.*queue-node" title="Implement">Implement</);
+  expect(queueList(html)).not.toContain("1. First");
+  overview.graphs[0].currentNodeName = "Feedback";
+  expect(queueList(render())).toContain(">Feedback<");
+  for (const name of [undefined, null, id]) {
+    overview.graphs[0].currentNodeName = name;
+    expect(render()).not.toContain(id);
+    expect(render()).not.toContain("queue-node");
+  }
+});

@@ -1,0 +1,349 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  buildGraphTopology,
+  detectBackEdges,
+  mapEventLevel,
+  parseSpecSections,
+  ProjectWorkspaceService,
+} from "../../src/services/projectWorkspaceService";
+import type { CanopyClient, CanopyGraphDetail } from "../../src/services/canopyClient";
+import type { ProjectService } from "../../src/services/projectService";
+import type { Logger } from "../../src/output/logger";
+
+function mockLogger(): Logger {
+  return {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+    show: vi.fn(),
+    dispose: vi.fn(),
+  } as unknown as Logger;
+}
+
+describe("parseSpecSections", () => {
+  it("extracts XML canonical sections", () => {
+    const sections = parseSpecSections(`
+      <spec>
+        <objective>Do the thing</objective>
+        <constraints>Stay on branch</constraints>
+        <guidelines></guidelines>
+      </spec>
+    `);
+    expect(sections).toEqual([
+      { id: "objective", title: "Objective", body: "Do the thing" },
+      { id: "constraints", title: "Constraints", body: "Stay on branch" },
+    ]);
+  });
+
+  it("falls back to markdown headings", () => {
+    const sections = parseSpecSections(`# Goal\nShip it\n\n## Notes\nBe careful`);
+    expect(sections.map((s) => s.id)).toEqual(["goal", "notes"]);
+    expect(sections[0].body).toContain("Ship it");
+  });
+});
+
+describe("mapEventLevel", () => {
+  it("maps fail/pass/warn/info tones", () => {
+    expect(mapEventLevel("node_failed", "Node failed")).toBe("error");
+    expect(mapEventLevel("spec_completed", "Spec completed")).toBe("success");
+    expect(mapEventLevel("graph_paused", "paused waiting")).toBe("warning");
+    expect(mapEventLevel("hook_fired", "Hook fired")).toBe("info");
+  });
+});
+
+describe("detectBackEdges", () => {
+  it("isolates retries by ID and breaks remaining cycles deterministically", () => {
+    const nodes = [{ id: "b" }, { id: "a" }];
+    const edges = [
+      { id: "1", from: "a", to: "b", condition: "pass" },
+      { id: "2", from: "a", to: "b", condition: "fail" },
+      { id: "3", from: "b", to: "a", condition: "always" },
+      { id: "4", from: "b", to: "b", condition: "always" },
+    ];
+    const result = detectBackEdges(nodes, edges);
+    expect(result.map(e => e.isBackEdge)).toEqual([false, true, true, true]);
+    expect(detectBackEdges(nodes.reverse(), edges.reverse()).reverse()).toEqual(result);
+  });
+
+  it("marks fail conditions and cyclic edges as back-edges", () => {
+    const edges = detectBackEdges(
+      [{ id: "a" }, { id: "b" }, { id: "c" }],
+      [
+        { id: "1", from: "a", to: "b", condition: "pass" },
+        { id: "2", from: "b", to: "c", condition: "pass" },
+        { id: "3", from: "c", to: "b", condition: "fail" },
+      ],
+    );
+    expect(edges.find((e) => e.id === "3")?.isBackEdge).toBe(true);
+    expect(edges.find((e) => e.id === "1")?.isBackEdge).toBeFalsy();
+  });
+
+  it("keeps forward quorum edges when Test sorts first beside fail retries", () => {
+    const ranks = [
+      ["Start"],
+      ["Design 1", "Design 2"],
+      ["Design"],
+      ["UX 1", "UX 2"],
+      ["UX"],
+      ["Implement 1", "Implement 2"],
+      ["Implement"],
+      ["Test"],
+      ["Package"],
+      ["Install"],
+    ];
+    // Live export can list Test before its upstream members; DFS must not
+    // treat fail retries as keeping Test on the active path for forward arcs.
+    const ids = ["Test", ...ranks.flat().filter((id) => id !== "Test")];
+    const edges = ranks.slice(1).flatMap((targets, i) =>
+      ranks[i].flatMap((from) =>
+        targets.map((to) => ({
+          id: `${from}->${to}`,
+          from,
+          to,
+          condition: "always",
+        })),
+      ),
+    );
+    for (const to of ranks[5]) {
+      edges.push({
+        id: `retry->${to}`,
+        from: "Test",
+        to,
+        condition: "fail",
+      });
+    }
+    const marked = detectBackEdges(
+      ids.map((id) => ({ id })),
+      edges,
+    );
+    expect(marked.filter((e) => e.isBackEdge).map((e) => e.id).sort()).toEqual([
+      "retry->Implement 1",
+      "retry->Implement 2",
+    ]);
+    expect(marked.find((e) => e.id === "Implement->Test")?.isBackEdge).toBe(false);
+    expect(marked.find((e) => e.id === "Implement 2->Implement")?.isBackEdge).toBe(
+      false,
+    );
+    const topology = buildGraphTopology(
+      "project",
+      {
+        id: "g",
+        name: "Feature to VSIX",
+        status: "running",
+        created_at: "",
+        queue: { name: "q" },
+        nodes: ids.map((id, position) => ({
+          id,
+          name: id,
+          position,
+          kind: "agent",
+          config: {},
+        })),
+        edges: edges.map(({ id, from, to, condition }) => ({
+          id,
+          from_node: from,
+          to_node: to,
+          condition,
+        })),
+      },
+      [],
+      0,
+    );
+    expect(topology.edges.filter((e) => e.isBackEdge)).toHaveLength(2);
+    expect(topology.edges.filter((e) => !e.isBackEdge)).toHaveLength(15);
+  });
+});
+
+describe("buildGraphTopology", () => {
+  it("merges latest runs into nodes and detects retry edges", () => {
+    const graph: CanopyGraphDetail = {
+      id: "g1",
+      name: "demo",
+      status: "completed",
+      queue: { name: "q1" },
+      created_at: "2026-12-11T00:00:00Z",
+      nodes: [
+        {
+          id: "a",
+          name: "Start",
+          kind: "check",
+          position: 1,
+          config: { command: "true" },
+        },
+        {
+          id: "b",
+          name: "Dev",
+          kind: "agent",
+          position: 2,
+          config: { model: "auto", platform: "cursor" },
+          infra_config: { infra_retry_limit: { value: 2 } },
+        },
+      ],
+      edges: [
+        {
+          id: "e1",
+          from_node: "a",
+          to_node: "b",
+          condition: "always",
+        },
+        {
+          id: "e2",
+          from_node: "b",
+          to_node: "a",
+          condition: "fail",
+        },
+      ],
+    };
+
+    const topology = buildGraphTopology(
+      "hash",
+      graph,
+      [
+        {
+          id: "r1",
+          node_id: "b",
+          node_name: "Dev",
+          status: "pass",
+          started_at: "2026-12-11T00:00:00Z",
+          completed_at: "2026-12-11T00:01:00Z",
+        },
+      ],
+      12,
+    );
+
+    expect(topology.nodeCount).toBe(2);
+    expect(topology.edgeCount).toBe(2);
+    expect(topology.runCount).toBe(12);
+    expect(topology.nodes.find((n) => n.id === "b")?.retries).toBe(2);
+    expect(topology.nodes.find((n) => n.id === "b")?.lastStatus).toBe("pass");
+    expect(topology.edges.find((e) => e.id === "e2")?.isBackEdge).toBe(true);
+  });
+});
+
+describe("ProjectWorkspaceService", () => {
+  it("returns undefined when project is missing", async () => {
+    const client = {} as CanopyClient;
+    const projects = {
+      getProject: vi.fn(() => undefined),
+    } as unknown as ProjectService;
+    const service = new ProjectWorkspaceService(client, projects, mockLogger());
+    expect(await service.getKnowledge("missing")).toBeUndefined();
+    expect(await service.getSpecDetail("missing", "s1")).toBeUndefined();
+  });
+
+  it("loads knowledge with partial-failure resilience", async () => {
+    const client = {
+      getProjectContext: vi.fn(async () => ({
+        activity: [],
+        project_knowledge: [
+          {
+            id: "k1",
+            title: "Fact",
+            body: "Body",
+            kind: "fact",
+          },
+        ],
+      })),
+    } as unknown as CanopyClient;
+    const projects = {
+      getProject: vi.fn(() => ({
+        workdir_hash: "h1",
+        path: "/tmp/p",
+        name: "p",
+      })),
+    } as unknown as ProjectService;
+
+    const service = new ProjectWorkspaceService(client, projects, mockLogger());
+    const knowledge = await service.getKnowledge("h1");
+    expect(knowledge?.entries).toHaveLength(1);
+    expect(knowledge?.entries[0].tags).toContain("fact");
+  });
+
+  it("assembles spec detail from get + notes", async () => {
+    const client = {
+      getSpec: vi.fn(async () => ({
+        id: "s1",
+        name: "Ship",
+        status: "completed",
+        code: "FEAT-1",
+        scope: "svc",
+        type: "feat",
+        description: "<objective>Goal</objective><constraints>Stay</constraints>",
+      })),
+      getSpecNotes: vi.fn(async () => [
+        {
+          owner_name: "Designer",
+          owner_kind: "node",
+          body: "Plan written",
+          updated_at: "2026-12-11T12:00:00Z",
+        },
+      ]),
+      listGraphs: vi.fn(async () => []),
+    } as unknown as CanopyClient;
+    const projects = {
+      getProject: vi.fn(() => ({
+        workdir_hash: "h1",
+        path: "/tmp/p",
+        name: "p",
+      })),
+    } as unknown as ProjectService;
+
+    const service = new ProjectWorkspaceService(client, projects, mockLogger());
+    const detail = await service.getSpecDetail("h1", "s1");
+    expect(detail?.code).toBe("FEAT-1");
+    expect(detail?.sections).toHaveLength(2);
+    expect(detail?.notes).toHaveLength(1);
+    expect(detail?.notes[0].author).toBe("Designer");
+  });
+});
+
+it("distinguishes empty context from failure and retries full knowledge", async () => {
+  const getProjectContext = vi.fn()
+    .mockResolvedValueOnce({ project_knowledge: [] })
+    .mockRejectedValueOnce(new Error("private daemon response"))
+    .mockResolvedValueOnce({ project_knowledge: [
+      { id: "abcd1234", title: "Project conventions", body: "Saved" },
+    ] });
+  const service = new ProjectWorkspaceService(
+    { getProjectContext } as unknown as CanopyClient,
+    { getProject: (workdir_hash: string) => ({ workdir_hash }) } as unknown as ProjectService,
+    mockLogger(),
+  );
+  const empty = await service.getKnowledge("a1b2c3d4");
+  expect(empty?.entries).toEqual([]);
+  expect(empty?.error).toBeUndefined();
+  const failed = await service.getKnowledge("a1b2c3d4");
+  expect(failed?.error).toBeTruthy();
+  expect(failed?.error).not.toContain("private");
+  const saved = await service.getKnowledge("a1b2c3d4");
+  expect(saved?.entries[0].title).toBe("Project conventions");
+  expect(saved?.error).toBeUndefined();
+  expect(getProjectContext).toHaveBeenLastCalledWith("a1b2c3d4", "full");
+});
+
+it("revalidates registration, ownership, snapshot and panel before deleting", async () => {
+  const hash = "a1b2c3d4";
+  const node = { id: "abcd1234", title: "Project conventions", body: "Saved" };
+  const getProjectContext = vi.fn().mockResolvedValue({ project_knowledge: [node] });
+  const deleteKnowledgeEntry = vi.fn();
+  const getProject = vi.fn().mockReturnValue({ workdir_hash: hash });
+  const service = new ProjectWorkspaceService(
+    { getProjectContext, deleteKnowledgeEntry } as never, { getProject } as never, mockLogger(),
+  );
+  const entry = (await service.getKnowledge(hash))!.entries[0];
+  const remove = (live = true) => service.removeKnowledgeEntry(hash, entry, () => live);
+  getProject.mockReturnValueOnce(undefined).mockReturnValueOnce({ workdir_hash: "h1" });
+  expect(await remove()).toBe(false);
+  expect(await remove()).toBe(false);
+  getProjectContext.mockRejectedValueOnce(new Error("offline"));
+  await expect(remove()).rejects.toThrow("Could not read");
+  for (const project_knowledge of [[], [{ ...node, title: "Changed" }], [{ ...node, project_hash: "h1" }]]) {
+    getProjectContext.mockResolvedValueOnce({ project_knowledge });
+    expect(await remove()).toBe(false);
+  }
+  expect(await remove(false)).toBe(false);
+  expect(deleteKnowledgeEntry).not.toHaveBeenCalled();
+  expect(await remove()).toBe(true);
+  expect(deleteKnowledgeEntry).toHaveBeenCalledWith(hash, node.id);
+});

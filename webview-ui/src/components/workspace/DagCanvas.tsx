@@ -1,0 +1,110 @@
+import { useEffect, useMemo, useRef } from "react";
+import type { GraphTopology } from "@shared/protocol";
+import { computeDAGLayout, pointsToPath } from "./dagLayout";
+
+function truncate(value: string, max: number): string {
+  return value.length <= max ? value : `${value.slice(0, max - 1)}…`;
+}
+
+export function DagCanvas({ topology, statuses, currentNodeId, selectedNodeId, select }: {
+  topology: GraphTopology;
+  statuses?: ReadonlyMap<string, string>;
+  currentNodeId?: string;
+  selectedNodeId?: string;
+  select: (id: string) => void;
+}) {
+  const layout = useMemo(() => computeDAGLayout(topology.nodes, topology.edges), [topology]);
+  const viewport = useRef<HTMLDivElement>(null);
+  const currentNode = layout.nodes.find(n => n.id === currentNodeId);
+  const x = currentNode?.x;
+  const y = currentNode?.y;
+  useEffect(() => {
+    const pane = viewport.current;
+    if (!pane || x === undefined || y === undefined || pane.contains(document.activeElement)) return;
+    // Follow step changes inside the canvas only. Polls and completion preserve manual scroll.
+    pane.scrollLeft = x + (currentNode?.width ?? 0) / 2 - pane.clientWidth / 2;
+    pane.scrollTop = y + (currentNode?.height ?? 0) / 2 - pane.clientHeight / 2;
+  }, [x, y, currentNode?.width, currentNode?.height]);
+
+  return (
+    <div className="dag-viewport" ref={viewport}>
+      <svg
+        width={layout.width}
+        height={layout.height}
+        className="dag-svg"
+      >
+        <defs>
+          <marker
+            id="dag-arrow"
+            markerWidth="8"
+            markerHeight="8"
+            refX="6"
+            refY="3"
+            orient="auto"
+          >
+            <path d="M0,0 L6,3 L0,6 Z" className="dag-arrow" />
+          </marker>
+        </defs>
+        {layout.edges.map((edge) => (
+          <path
+            key={edge.id}
+            d={pointsToPath(edge.points)}
+            className={`dag-edge ${edge.isBackEdge ? "back" : ""}`}
+            markerEnd="url(#dag-arrow)"
+            fill="none"
+          />
+        ))}
+        {layout.nodes.slice().sort((a, b) => a.x - b.x || a.y - b.y).map((node) => {
+          const meta = topology?.nodes.find((n) => n.id === node.id);
+          // Run-scoped maps never paint "unknown"; missing key → pending (filled upstream too).
+          const status = (statuses ? statuses.get(node.id) ?? "pending" : meta?.lastStatus) ?? "unknown";
+          const current = node.id === currentNodeId;
+          const selected = node.id === selectedNodeId;
+          return (
+            <g
+              key={node.id}
+              className="dag-node"
+              role="button" tabIndex={0}
+              aria-label={`${node.label} · ${status} · Select step`}
+              aria-pressed={selected}
+              aria-current={current ? "step" : undefined}
+              onFocus={event => event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" })}
+              onKeyDown={event => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  select(node.id);
+                }
+              }}
+              onClick={() => select(node.id)}
+              style={{ cursor: "pointer" }}
+            >
+              <title>{`${node.label} · ${status}`}</title>
+              {current && <rect className="dag-current" x={node.x - 4} y={node.y - 4}
+                width={node.width + 8} height={node.height + 8} rx={9} />}
+              <rect
+                x={node.x}
+                y={node.y}
+                width={node.width}
+                height={node.height}
+                rx={6}
+                className={`dag-node-rect kind-${meta?.kind ?? "other"} ${
+                  selected ? "selected" : ""
+                } status-${status.toLowerCase()}`}
+              />
+              <text
+                x={node.x + node.width / 2}
+                y={node.y + 15}
+                textAnchor="middle"
+                className="dag-node-label"
+              >
+                {truncate(node.label, 16)}
+              </text>
+              <text className="dag-node-label" textAnchor="middle"
+                x={node.x + node.width / 2} y={node.y + 30}>{truncate(status, 16)}</text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}

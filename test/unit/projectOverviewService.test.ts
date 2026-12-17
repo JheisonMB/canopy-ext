@@ -1,0 +1,400 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  ProjectOverviewService,
+  deriveStatus,
+} from "../../src/services/projectOverviewService";
+import type { ProjectOverviewSnapshot } from "@shared/protocol";
+import type { ProjectService } from "../../src/services/projectService";
+import type { CanopyClient } from "../../src/services/canopyClient";
+import type { Logger } from "../../src/output/logger";
+
+function mockLogger(): Logger {
+  return {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+    show: vi.fn(),
+    dispose: vi.fn(),
+  } as unknown as Logger;
+}
+
+describe("deriveStatus", () => {
+  it("returns offline / active / queued / idle", () => {
+    expect(
+      deriveStatus({
+        connected: false,
+        counts: { active: 0, queued: 0 },
+        graphs: [],
+      }),
+    ).toBe("offline");
+    expect(
+      deriveStatus({
+        connected: true,
+        counts: { active: 1, queued: 0 },
+        graphs: [],
+      }),
+    ).toBe("active");
+    expect(
+      deriveStatus({
+        connected: true,
+        counts: { active: 0, queued: 2 },
+        graphs: [],
+      }),
+    ).toBe("queued");
+    expect(
+      deriveStatus({
+        connected: true,
+        counts: { active: 0, queued: 0 },
+        graphs: [{ status: "completed", blocked: false }],
+      }),
+    ).toBe("idle");
+  });
+});
+
+describe("ProjectOverviewService", () => {
+  it("aggregates direct + graph-linked specs and groups by scope", async () => {
+    const client = {
+      listAllSpecs: vi.fn(async () => [
+        {
+          id: "1",
+          name: "direct",
+          status: "completed",
+          workdir: "/tmp/alpha",
+          scope: "creatio",
+          code: "FEAT-1",
+        },
+        {
+          id: "2",
+          name: "linked",
+          status: "running",
+          workdir: null,
+          graph_id: "g1",
+          scope: "identity",
+          code: "FEAT-2",
+        },
+        {
+          id: "3",
+          name: "other",
+          status: "pending",
+          workdir: "/tmp/other",
+          scope: "other",
+        },
+      ]),
+      listGraphs: vi.fn(async () => [
+        {
+          id: "g1",
+          name: "alpha-graph",
+          status: "running",
+          workdir: "/tmp/alpha",
+          blocked: false,
+          queue: { id: "q1", name: "creatio" },
+          created_at: "2026-12-12T00:00:00Z",
+        },
+      ]),
+      listQueues: vi.fn(async () => [{ id: "q1", name: "creatio" }]),
+      listQueueMembers: vi.fn(async () => []),
+      getProjectContext: vi.fn(async () => ({
+        activity: [
+          {
+            id: 1,
+            created_at: 1_700_000_000,
+            message: "Completed",
+            source: "graph:alpha-graph",
+          },
+        ],
+        project_knowledge: [
+          {
+            id: "k1",
+            title: "Signal",
+            body: "A durable project fact",
+            kind: "fact",
+          },
+        ],
+      })),
+    } as unknown as CanopyClient;
+
+    const projects = {
+      getProject: vi.fn(() => ({
+        name: "alpha",
+        path: "/tmp/alpha",
+        workdir_hash: "aaa",
+        counts: {
+          active: 1,
+          queued: 0,
+          done: 1,
+          failed: 0,
+          skipped: 0,
+          total: 2,
+        },
+      })),
+      getConnection: vi.fn(() => "connected"),
+      getConnectionError: vi.fn(() => undefined),
+      getDaemonStatus: vi.fn(() => ({
+        connected: true,
+        version: "3.2.3",
+        port: 7755,
+      })),
+    } as unknown as ProjectService;
+
+    const service = new ProjectOverviewService(client, projects, mockLogger());
+    const overview = await service.getOverview("aaa");
+
+    expect(overview?.status).toBe("active");
+    expect(overview?.counts).toEqual({
+      active: 1,
+      queued: 0,
+      done: 1,
+      failed: 0,
+      skipped: 0,
+      total: 2,
+    });
+    expect(overview?.specs.map((s) => s.code)).toEqual(["FEAT-1", "FEAT-2"]);
+    expect(overview?.specsByScope).toEqual([
+      { scope: "creatio", count: 1 },
+      { scope: "identity", count: 1 },
+    ]);
+    expect(overview?.queues[0]?.name).toBe("creatio");
+    expect(overview?.signals[0]?.title).toBe("Signal");
+    expect(overview?.activity).toHaveLength(1);
+  });
+
+  it("degrades when intelligence fails but still returns specs", async () => {
+    const client = {
+      listAllSpecs: vi.fn(async () => [
+        {
+          id: "1",
+          name: "direct",
+          status: "completed",
+          workdir: "/tmp/alpha",
+          scope: "creatio",
+        },
+      ]),
+      listGraphs: vi.fn(async () => []),
+      listQueues: vi.fn(async () => []),
+      getProjectContext: vi.fn(async () => {
+        throw new Error("intel down");
+      }),
+    } as unknown as CanopyClient;
+
+    const projects = {
+      getProject: vi.fn(() => ({
+        name: "alpha",
+        path: "/tmp/alpha",
+        workdir_hash: "aaa",
+        counts: emptyLike(),
+      })),
+      getConnection: vi.fn(() => "connected"),
+      getConnectionError: vi.fn(() => undefined),
+      getDaemonStatus: vi.fn(() => ({ connected: true, version: "3.2.3", port: 7755 })),
+    } as unknown as ProjectService;
+
+    const service = new ProjectOverviewService(client, projects, mockLogger());
+    const overview = await service.getOverview("aaa");
+    expect(overview?.specs).toHaveLength(1);
+    expect(overview?.activity).toEqual([]);
+    expect(overview?.signals).toEqual([]);
+    expect(overview?.signalsUnavailable).toBe(true);
+    expect(overview?.status).toBe("idle");
+  });
+});
+
+function emptyLike() {
+  return { active: 0, queued: 0, done: 0, failed: 0, skipped: 0, total: 0 };
+}
+
+it("resolves by ID then unique name, reads only the first summary and isolates failures", async () => {
+  const queue = { id: "q1", name: "old" };
+  const client = {
+    listAllSpecs: vi.fn().mockRejectedValue(new Error("specs down")),
+    listGraphs: vi.fn().mockResolvedValue([
+      { id: "g1", name: "A", queue }, { id: "g2", name: "B", queue: { name: "beta" } },
+      { id: "g3", name: "C", archived: true, queue: { id: "unknown" } },
+    ]),
+    listQueues: vi.fn().mockResolvedValue([{ id: "q2", name: "beta" }, { id: "q1", name: "renamed" }]),
+    listQueueMembers: vi.fn().mockResolvedValue([]),
+    getProjectContext: vi.fn().mockResolvedValue({ activity: [], project_knowledge: [] }),
+  };
+  const projects = {
+    getProject: () => ({ workdir_hash: "p", path: "/p" }),
+    getConnection: () => "connected", getDaemonStatus: vi.fn(),
+  };
+  const service = new ProjectOverviewService(client as never, projects as never, mockLogger());
+  const snapshot = await service.getOverview("p");
+  expect(snapshot?.specsUnavailable).toBe(true);
+  expect(snapshot?.graphs.map(g => g.queueName)).toEqual(["renamed", "beta"]);
+  expect(snapshot?.queues[0].id).toBe("q2");
+  expect(client.listQueueMembers.mock.calls).toEqual([["q2"]]);
+  client.listQueues.mockResolvedValueOnce([{ id: "q1", name: "beta" }, { id: "q2", name: "beta" }]);
+  expect((await service.getOverview("p"))?.queueError).toContain("Cannot identify");
+  expect(client.listQueueMembers).toHaveBeenCalledTimes(1);
+  client.listGraphs.mockRejectedValueOnce(new Error("offline"));
+  expect((await service.getOverview("p"))?.graphsUnavailable).toBe(true);
+});
+
+it("revalidates queue controls against fresh bindings and status and retries a refused launch", async () => {
+  const client = {
+    graphControlRun: vi.fn().mockRejectedValueOnce(new Error("refused")).mockResolvedValue({}),
+    graphControlPause: vi.fn(),
+  };
+  const service = new ProjectOverviewService(client as never, {} as never, mockLogger());
+  const graph = { id: "g", name: "Build", queueId: "q", status: "idle", blocked: false };
+  const snapshot = {
+    projectHash: "p", status: "active", queues: [{ id: "q", name: "Primary" }],
+    graphs: [graph, { ...graph, id: "a", name: "Alpha" }],
+  } as ProjectOverviewSnapshot;
+  vi.spyOn(service, "getOverview").mockResolvedValue(snapshot);
+  const start = { projectHash: "p", queueId: "q", requestId: "1", action: "start", graphId: "g" } as const;
+  const preferred = { ...start, preferredId: "g" };
+  await expect(service.changeQueue(start)).rejects.toThrow("changed");
+  await expect(service.changeQueue({ ...preferred, action: "stop" })).rejects.toThrow("changed");
+  await expect(service.changeQueue(preferred)).rejects.toThrow("refused");
+  await service.changeQueue(preferred);
+  graph.blocked = true;
+  await expect(service.changeQueue(preferred)).rejects.toThrow("changed");
+  await service.changeQueue({ ...preferred, action: "stop" });
+  graph.queueId = "other";
+  await expect(service.changeQueue({ ...preferred, action: "stop" })).rejects.toThrow("changed");
+  snapshot.status = "offline";
+  await expect(service.changeQueue({ ...start, graphId: "a" })).rejects.toThrow("changed");
+  expect(client.graphControlRun.mock.calls).toEqual([["g", { queueId: "q" }], ["g", { queueId: "q" }]]);
+  expect(client.graphControlPause.mock.calls).toEqual([["g"]]);
+});
+
+describe("Queue Start", () => {
+  const start = { projectHash: "p", queueId: "q", requestId: "1", action: "start", graphId: "g" } as const;
+
+  function setup(status: string) {
+    const client = { graphControlReset: vi.fn(), graphControlRun: vi.fn(), graphControlPause: vi.fn() };
+    const service = new ProjectOverviewService(client as never, {} as never, mockLogger());
+    const graph = { id: "g", name: "Build", queueId: "q", status, blocked: false };
+    vi.spyOn(service, "getOverview").mockResolvedValue({
+      projectHash: "p", status: "active", queues: [{ id: "q", name: "Primary" }], graphs: [graph],
+    } as ProjectOverviewSnapshot);
+    return { client, service, graph };
+  }
+
+  it.each(["completed", "failed"])("waits for reset before running the same queue on %s", async status => {
+    const { client, service } = setup(status);
+    let finishReset!: () => void;
+    client.graphControlReset.mockReturnValue(new Promise<void>(resolve => { finishReset = resolve; }));
+    const pending = service.changeQueue(start);
+    await vi.waitFor(() => expect(client.graphControlReset.mock.calls).toEqual([["g"]]));
+    expect(client.graphControlRun).not.toHaveBeenCalled();
+    finishReset();
+    await pending;
+    expect(client.graphControlRun.mock.calls).toEqual([["g", { queueId: "q" }]]);
+  });
+
+  it.each(["idle", "ready", "paused"])("runs directly on %s", async status => {
+    const { client, service } = setup(status);
+    await service.changeQueue(start);
+    expect(client.graphControlReset).not.toHaveBeenCalled();
+    expect(client.graphControlRun.mock.calls).toEqual([["g", { queueId: "q" }]]);
+  });
+
+  it.each(["running", "blocked", "pausing", "pause_pending", "completed"])("rejects busy %s and allows Stop", async status => {
+    const { client, service, graph } = setup(status);
+    graph.blocked = status === "completed";
+    await expect(service.changeQueue(start)).rejects.toThrow("changed");
+    await service.changeQueue({ ...start, action: "stop" });
+    expect(client.graphControlPause.mock.calls).toEqual([["g"]]);
+    expect(client.graphControlReset).not.toHaveBeenCalled();
+    expect(client.graphControlRun).not.toHaveBeenCalled();
+  });
+
+  it("rejects a stale binding before resetting", async () => {
+    const { client, service } = setup("completed");
+    await expect(service.changeQueue({ ...start, graphId: "old" })).rejects.toThrow("changed");
+    expect(client.graphControlReset).not.toHaveBeenCalled();
+    expect(client.graphControlRun).not.toHaveBeenCalled();
+  });
+
+  it("reports reset failure and skips run", async () => {
+    const { client, service } = setup("failed");
+    client.graphControlReset.mockRejectedValueOnce(new Error("denied"));
+    await expect(service.changeQueue(start)).rejects.toThrow("Queue reset failed. denied");
+    expect(client.graphControlRun).not.toHaveBeenCalled();
+  });
+
+  it("reports run failure after reset and retries from idle without another reset", async () => {
+    const { client, service, graph } = setup("completed");
+    client.graphControlRun.mockRejectedValueOnce("refused");
+    await expect(service.changeQueue(start)).rejects.toThrow("Queue reset succeeded but run failed. refused");
+    graph.status = "idle";
+    await service.changeQueue(start);
+    expect(client.graphControlReset.mock.calls).toEqual([["g"]]);
+    expect(client.graphControlRun.mock.calls).toEqual([["g", { queueId: "q" }], ["g", { queueId: "q" }]]);
+  });
+});
+
+it("protects the first active member on a fresh read and removes waiting members without pausing", async () => {
+  const client = { queueRemoveSpec: vi.fn(), graphControlPause: vi.fn() };
+  const service = new ProjectOverviewService(client as never, {} as never, mockLogger());
+  const graph = { id: "g", name: "Build", queueId: "q", status: "running", blocked: false };
+  const expected = ["finished", "a", "b"];
+  const snapshot: ProjectOverviewSnapshot = {
+    projectHash: "p", status: "active", queues: [{ id: "q", name: "Primary" }], specs: [],
+    name: "Project", path: "/p", daemonLabel: "ok", activity: [], signals: [], updatedAt: 1, specsByScope: [],
+    counts: { active: 0, queued: 2, done: 1, failed: 0, skipped: 0, total: 3 },
+    members: expected.map((id, i) => ({ id, name: id, status: i ? "pending" : "completed" })),
+    graphs: [{ ...graph, id: "idle", status: "idle" }, graph],
+  };
+  vi.spyOn(service, "getOverview").mockResolvedValue(snapshot);
+  const remove = { projectHash: "p", queueId: "q", requestId: "r", action: "remove", specId: "a", expected } as const;
+  await expect(service.changeQueue(remove)).rejects.toThrow("Stop the queue");
+  await service.changeQueue({ ...remove, specId: "b" });
+  expect(client.queueRemoveSpec.mock.calls).toEqual([["q", "b"]]);
+  expect(client.graphControlPause).not.toHaveBeenCalled();
+  graph.status = "paused";
+  snapshot.members!.pop();
+  await service.changeQueue({ ...remove, expected: ["finished", "a"] });
+  expect(client.queueRemoveSpec).toHaveBeenLastCalledWith("q", "a");
+});
+
+it("resolves running queue steps without losing membership on detail failure", async () => {
+  const queue = { id: "q", name: "Primary" };
+  const id = "22222222-2222-4222-8222-222222222222";
+  const graph = { id: "g", name: "Build", queue, current_node: id, status: "paused" };
+  const members = [{ id: "f", status: "failed" }, { id: "s", status: "running" }];
+  const detail = { id: "g", workdir: "/p", nodes: [{ id, name: "Implement" }] };
+  const client = {
+    listAllSpecs: async () => [],
+    listGraphs: async () => [graph],
+    listQueues: async () => [queue],
+    listQueueMembers: async () => members,
+    getProjectContext: async () => ({ activity: [], project_knowledge: [] }),
+    getGraph: vi.fn().mockResolvedValue(detail),
+  };
+  const projects = {
+    getProject: () => ({ workdir_hash: "p", path: "/p" }),
+    getConnection: () => "connected", getDaemonStatus: vi.fn(),
+  };
+  const service = new ProjectOverviewService(client as never, projects as never, mockLogger());
+  const read = () => service.getOverview("p");
+  const snapshot = await read();
+  expect(snapshot?.graphs[0].currentNode).toBe(id);
+  expect(snapshot?.graphs[0]).not.toHaveProperty("nodes");
+  expect(snapshot?.graphs[0]).toHaveProperty("currentNodeName", "Implement");
+  graph.current_node = "Implement";
+  expect((await read())?.graphs[0].currentNodeName).toBe("Implement");
+  for (const invalid of [
+    { ...detail, id: "other" },
+    { ...detail, workdir: "/other" },
+    { ...detail, nodes: [] },
+    { ...detail, nodes: [...detail.nodes, { id: "second", name: "Implement" }] },
+  ]) {
+    client.getGraph.mockResolvedValueOnce(invalid);
+    expect((await read())?.graphs[0].currentNodeName).toBeNull();
+  }
+  client.getGraph.mockRejectedValueOnce(new Error("detail unavailable"));
+  const failed = await read();
+  expect(failed?.graphs[0].currentNodeName).toBeNull();
+  expect(failed?.members).toEqual(members);
+  expect(failed?.queueError).toBeUndefined();
+
+  client.getGraph.mockClear();
+  members[1].status = "pending";
+  await read();
+  expect(client.getGraph).not.toHaveBeenCalled();
+});

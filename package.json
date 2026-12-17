@@ -1,0 +1,322 @@
+{
+  "name": "canopy-ext",
+  "displayName": "Canopy",
+  "description": "Canopy VS Code extension with TreeView pane, Output channel, Webview panel, and context-scoped chat",
+  "version": "0.1.3",
+  "publisher": "lobo1111",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [],
+  "main": "./dist/extension.js",
+  "workspaces": [
+    "webview-ui"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "canopy",
+          "title": "Canopy",
+          "icon": "media/canopy-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "canopy": [
+        {
+          "id": "canopy.explorer",
+          "name": "Projects"
+        },
+        {
+          "type": "webview",
+          "id": "canopy.contextChat",
+          "name": "Project Chat"
+        },
+        {
+          "type": "webview",
+          "id": "canopy.generalChat",
+          "name": "General Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "canopy.refresh",
+        "title": "Canopy: Refresh Projects",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "canopy.addProject",
+        "title": "Canopy: Add Project",
+        "icon": "$(add)"
+      },
+      {
+        "command": "canopy.removeProject",
+        "title": "Canopy: Remove Project",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "canopy.filterProjects",
+        "title": "Canopy: Filter Projects",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "canopy.clearFilter",
+        "title": "Canopy: Clear Project Filter",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "canopy.openWebview",
+        "title": "Canopy: Open Project",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "canopy.showOutput",
+        "title": "Canopy: Show Output"
+      },
+      {
+        "command": "canopy.focusGeneralChat",
+        "title": "Canopy: Focus General Chat"
+      },
+      {
+        "command": "canopy.openItemChat",
+        "title": "Canopy: Open Item Chat"
+      },
+      {
+        "command": "canopy.openContextChat",
+        "title": "Canopy: Open Project Chat"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "canopy.addProject",
+          "when": "view == canopy.explorer",
+          "group": "navigation@1"
+        },
+        {
+          "command": "canopy.filterProjects",
+          "when": "view == canopy.explorer",
+          "group": "navigation@2"
+        },
+        {
+          "command": "canopy.clearFilter",
+          "when": "view == canopy.explorer",
+          "group": "navigation@3"
+        },
+        {
+          "command": "canopy.refresh",
+          "when": "view == canopy.explorer",
+          "group": "navigation@4"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "canopy.openWebview",
+          "when": "view == canopy.explorer && viewItem == canopyProject",
+          "group": "inline@1"
+        },
+        {
+          "command": "canopy.removeProject",
+          "when": "view == canopy.explorer && viewItem == canopyProject",
+          "group": "inline@2"
+        },
+        {
+          "command": "canopy.openItemChat",
+          "when": "view == canopy.explorer && viewItem == canopyProject"
+        },
+        {
+          "command": "canopy.openContextChat",
+          "when": "view == canopy.explorer && viewItem == canopyProject"
+        },
+        {
+          "command": "canopy.removeProject",
+          "when": "view == canopy.explorer && viewItem == canopyProject"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "canopy.openWebview",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Canopy",
+      "properties": {
+        "canopy.logLevel": {
+          "type": "string",
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ],
+          "default": "info",
+          "description": "Minimum log level written to the Canopy Output channel"
+        },
+        "canopy.daemonPort": {
+          "type": "number",
+          "default": 7755,
+          "description": "Local Canopy daemon MCP HTTP port"
+        },
+        "canopy.refreshIntervalMs": {
+          "type": "number",
+          "default": 5000,
+          "minimum": 1000,
+          "description": "How often the Projects view polls the Canopy daemon"
+        },
+        "canopy.ai.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable AI responses in Canopy chats"
+        },
+        "canopy.ai.provider": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "cursor",
+            "codex"
+          ],
+          "default": "auto",
+          "description": "Preferred AI provider. Use auto to follow canopy.ai.fallbackOrder"
+        },
+        "canopy.ai.autoFallback": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically try the next enabled provider when the preferred one is unavailable or fails"
+        },
+        "canopy.ai.fallbackOrder": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "cursor",
+              "codex"
+            ]
+          },
+          "default": [
+            "cursor",
+            "codex"
+          ],
+          "description": "Provider priority order used for auto mode and fallback"
+        },
+        "canopy.ai.timeoutMs": {
+          "type": "number",
+          "default": 120000,
+          "minimum": 1000,
+          "description": "Per-turn timeout in milliseconds for CLI AI providers"
+        },
+        "canopy.ai.cursor.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Cursor CLI AI provider"
+        },
+        "canopy.ai.cursor.command": {
+          "type": "string",
+          "default": "agent",
+          "description": "Executable used for the Cursor CLI provider (agent or cursor-agent)"
+        },
+        "canopy.ai.cursor.model": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Cursor model override (empty uses CLI default)"
+        },
+        "canopy.ai.cursor.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra arguments appended to the Cursor CLI invocation"
+        },
+        "canopy.ai.codex.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Codex CLI AI provider"
+        },
+        "canopy.ai.codex.command": {
+          "type": "string",
+          "default": "codex",
+          "description": "Executable used for the Codex CLI provider"
+        },
+        "canopy.ai.codex.model": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Codex model override (empty uses CLI default)"
+        },
+        "canopy.ai.codex.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra arguments appended to the Codex CLI invocation"
+        },
+        "canopy.chat.generalSkill.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the general-chat project management skill"
+        },
+        "canopy.chat.generalSkill.prompt": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Custom skill instructions for general Canopy chat. Leave empty to use the built-in project management skill (list / summarize / add / open projects)."
+        },
+        "canopy.chat.generalSkill.includeProjectSnapshot": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include a live Canopy project snapshot in general-chat prompts"
+        },
+        "canopy.chat.generalSkill.includeSettingsSnapshot": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include current Canopy extension settings in general-chat prompts"
+        },
+        "canopy.chat.projectSkill.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable default instructions for project context chat"
+        },
+        "canopy.chat.projectSkill.prompt": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Default skill instructions for project context chat. Applied to every project under this settings scope. Leave empty for no extra instructions. Does not inherit general-chat skill or snapshots."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "npm run build:ext && npm run build:webview",
+    "build:ext": "node esbuild.mjs",
+    "build:webview": "npm run build --workspace=webview-ui",
+    "watch": "node esbuild.mjs --watch & npm run watch --workspace=webview-ui",
+    "watch:ext": "node esbuild.mjs --watch",
+    "watch:webview": "npm run watch --workspace=webview-ui",
+    "typecheck": "tsc --noEmit && npm run typecheck --workspace=webview-ui",
+    "lint": "eslint \"src/**/*.{ts,tsx}\" \"shared/**/*.ts\" \"test/**/*.ts\" \"webview-ui/src/**/*.{ts,tsx}\" \"*.mjs\"",
+    "test": "npm run test:unit",
+    "test:unit": "vitest run",
+    "test:integration": "vscode-test",
+    "package": "bash scripts/package-prep.sh && npm run build && vsce package --no-dependencies --no-rewrite-relative-links --allow-missing-repository",
+    "vscode:prepublish": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "@typescript-eslint/eslint-plugin": "^8.18.0",
+    "@typescript-eslint/parser": "^8.18.0",
+    "@vscode/test-cli": "^0.0.10",
+    "@vscode/test-electron": "^2.4.1",
+    "@vscode/vsce": "^3.2.1",
+    "esbuild": "^0.24.0",
+    "eslint": "^9.16.0",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

@@ -1,0 +1,253 @@
+import { describe, expect, it, vi } from "vitest";
+import { ProviderRouter } from "../../src/services/ai/providerRouter";
+import type { AiConfig, AiProvider } from "../../src/services/ai/types";
+import {
+  AiDisabledError,
+  AiUnavailableError,
+} from "../../src/services/ai/types";
+import type { Logger } from "../../src/output/logger";
+
+function mockLogger(): Logger {
+  return {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+    show: vi.fn(),
+    dispose: vi.fn(),
+  } as unknown as Logger;
+}
+
+function baseConfig(overrides: Partial<AiConfig> = {}): AiConfig {
+  const base: AiConfig = {
+    enabled: true,
+    provider: "auto",
+    autoFallback: true,
+    fallbackOrder: ["cursor", "codex"],
+    timeoutMs: 5_000,
+    cursor: {
+      enabled: true,
+      command: "agent",
+      model: "",
+      extraArgs: [],
+    },
+    codex: {
+      enabled: true,
+      command: "codex",
+      model: "",
+      extraArgs: [],
+    },
+  };
+  return {
+    ...base,
+    ...overrides,
+    cursor: {
+      ...base.cursor,
+      ...(overrides.cursor ?? {}),
+    },
+    codex: {
+      ...base.codex,
+      ...(overrides.codex ?? {}),
+    },
+  };
+}
+
+function fakeProvider(
+  id: string,
+  opts: {
+    available?: boolean;
+    complete?: AiProvider["complete"];
+  } = {},
+): AiProvider {
+  return {
+    id,
+    label: id,
+    isAvailable: async () => opts.available ?? true,
+    complete:
+      opts.complete ??
+      (async () => ({
+        content: `${id}-ok`,
+        providerId: id,
+      })),
+  };
+}
+
+describe("ProviderRouter", () => {
+  it("throws when AI is disabled", async () => {
+    const router = new ProviderRouter(
+      [fakeProvider("cursor"), fakeProvider("codex")],
+      baseConfig({ enabled: false }),
+      mockLogger(),
+    );
+
+    await expect(
+      router.complete({
+        messages: [],
+        tools: [],
+        scope: { kind: "general" },
+      }),
+    ).rejects.toBeInstanceOf(AiDisabledError);
+  });
+
+  it("throws when no providers are enabled", async () => {
+    const router = new ProviderRouter(
+      [fakeProvider("cursor"), fakeProvider("codex")],
+      baseConfig({
+        cursor: { enabled: false, command: "agent", model: "", extraArgs: [] },
+        codex: { enabled: false, command: "codex", model: "", extraArgs: [] },
+      }),
+      mockLogger(),
+    );
+
+    await expect(
+      router.complete({
+        messages: [],
+        tools: [],
+        scope: { kind: "general" },
+      }),
+    ).rejects.toBeInstanceOf(AiUnavailableError);
+  });
+
+  it("uses the preferred provider when fallback is disabled", async () => {
+    const cursor = fakeProvider("cursor");
+    const codex = fakeProvider("codex", {
+      complete: async () => {
+        throw new Error("should not run");
+      },
+    });
+    const router = new ProviderRouter(
+      [cursor, codex],
+      baseConfig({ provider: "cursor", autoFallback: false }),
+      mockLogger(),
+    );
+
+    const result = await router.complete({
+      messages: [],
+      tools: [],
+      scope: { kind: "general" },
+    });
+    expect(result.providerId).toBe("cursor");
+    expect(result.content).toBe("cursor-ok");
+  });
+
+  it("falls back when preferred provider is unavailable", async () => {
+    const cursor = fakeProvider("cursor", { available: false });
+    const codex = fakeProvider("codex");
+    const router = new ProviderRouter(
+      [cursor, codex],
+      baseConfig({ provider: "cursor", autoFallback: true }),
+      mockLogger(),
+    );
+
+    const result = await router.complete({
+      messages: [],
+      tools: [],
+      scope: { kind: "general" },
+    });
+    expect(result.providerId).toBe("codex");
+  });
+
+  it("falls back when preferred provider fails at runtime", async () => {
+    const cursor = fakeProvider("cursor", {
+      complete: async () => {
+        throw new Error("boom");
+      },
+    });
+    const codex = fakeProvider("codex");
+    const router = new ProviderRouter(
+      [cursor, codex],
+      baseConfig({ provider: "auto", autoFallback: true }),
+      mockLogger(),
+    );
+
+    const result = await router.complete({
+      messages: [],
+      tools: [],
+      scope: { kind: "general" },
+    });
+    expect(result.providerId).toBe("codex");
+  });
+
+  it("respects fallback order in auto mode", async () => {
+    const calls: string[] = [];
+    const cursor = fakeProvider("cursor", {
+      available: false,
+      complete: async () => {
+        calls.push("cursor");
+        return { content: "c", providerId: "cursor" };
+      },
+    });
+    const codex = fakeProvider("codex", {
+      complete: async () => {
+        calls.push("codex");
+        return { content: "x", providerId: "codex" };
+      },
+    });
+    const router = new ProviderRouter(
+      [cursor, codex],
+      baseConfig({
+        provider: "auto",
+        fallbackOrder: ["codex", "cursor"],
+      }),
+      mockLogger(),
+    );
+
+    const result = await router.complete({
+      messages: [],
+      tools: [],
+      scope: { kind: "general" },
+    });
+    expect(result.providerId).toBe("codex");
+    expect(calls).toEqual(["codex"]);
+  });
+
+  it("reports all failures when every provider fails", async () => {
+    const router = new ProviderRouter(
+      [
+        fakeProvider("cursor", {
+          complete: async () => {
+            throw new Error("cursor down");
+          },
+        }),
+        fakeProvider("codex", {
+          complete: async () => {
+            throw new Error("codex down");
+          },
+        }),
+      ],
+      baseConfig(),
+      mockLogger(),
+    );
+
+    try {
+      await router.complete({
+        messages: [],
+        tools: [],
+        scope: { kind: "general" },
+      });
+      expect.fail("expected failure");
+    } catch (err) {
+      expect(err).toBeInstanceOf(AiUnavailableError);
+      const unavailable = err as AiUnavailableError;
+      expect(unavailable.failures).toHaveLength(2);
+      expect(unavailable.message).toContain("cursor down");
+      expect(unavailable.message).toContain("codex down");
+    }
+  });
+
+  it("supports registering a custom provider", async () => {
+    const router = new ProviderRouter([], baseConfig(), mockLogger());
+    router.register(
+      fakeProvider("cursor", {
+        complete: async () => ({ content: "custom", providerId: "cursor" }),
+      }),
+    );
+
+    const result = await router.complete({
+      messages: [],
+      tools: [],
+      scope: { kind: "general" },
+    });
+    expect(result.content).toBe("custom");
+  });
+});

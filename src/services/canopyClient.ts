@@ -1,0 +1,1028 @@
+import { spawn } from "child_process";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import type { Logger } from "../output/logger";
+
+export interface CanopyProjectRecord {
+  name: string;
+  path: string;
+  workdir_hash: string;
+  description?: string | null;
+  tags?: string[] | null;
+}
+
+export interface CanopySpecRecord {
+  id: string;
+  name: string;
+  status: string;
+  workdir?: string | null;
+  graph_id?: string | null;
+  code?: string | null;
+  scope?: string | null;
+  type?: string | null;
+  description?: string | null;
+  commit_message?: string | null;
+}
+
+export interface CanopySpecNoteRecord {
+  owner_id?: string | null;
+  owner_kind?: string | null;
+  owner_name?: string | null;
+  author_model?: string | null;
+  author_platform?: string | null;
+  body: string;
+  updated_at?: string | null;
+}
+
+export interface CanopyGraphNodeRecord {
+  id: string;
+  name: string;
+  kind: string;
+  position?: number | null;
+  config?: Record<string, unknown> | null;
+  infra_config?: Record<string, unknown> | null;
+}
+
+export interface CanopyGraphEdgeRecord {
+  id: string;
+  from_node: string;
+  to_node: string;
+  condition?: string | null;
+}
+
+/** Spec binding returned on graph.get; used for Run-progress scope. */
+export interface CanopyGraphSpecRef {
+  id: string;
+  status: string;
+  name?: string;
+  code?: string | null;
+  current_node?: string | null;
+}
+
+export interface CanopyGraphDetail {
+  active_execution_id?: string;
+  id: string;
+  name: string;
+  status: string;
+  workdir?: string | null;
+  archived?: boolean;
+  blocked?: boolean;
+  blocker?: string | null;
+  current_node?: string | null;
+  created_at?: string | null;
+  queue?: { id?: string; name?: string } | null;
+  /** Ordered specs from graph.get when present. */
+  specs?: CanopyGraphSpecRef[];
+  nodes: CanopyGraphNodeRecord[];
+  edges: CanopyGraphEdgeRecord[];
+}
+
+export interface CanopyNodeRunRecord {
+  input?: unknown;
+  prompt?: string;
+  session_id?: string;
+  graph_id?: string;
+  execution_id?: string;
+  blocker?: unknown;
+  result?: unknown;
+  id: string;
+  node_id: string;
+  node_name: string;
+  status: string;
+  iteration?: number | null;
+  spec_id?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  model?: string | null;
+  platform?: string | null;
+  error?: string | null;
+  summary?: string | null;
+  output?: unknown;
+}
+
+export interface CanopyNodeRunsPage {
+  graph_id: string;
+  total: number;
+  runs: CanopyNodeRunRecord[];
+  omitted?: number;
+  truncated?: boolean;
+}
+
+export interface CanopyGraphEventRecord {
+  node_run_id?: string;
+  id: number | string;
+  kind: string;
+  message: string;
+  created_at?: string | null;
+  node_name?: string | null;
+  spec_name?: string | null;
+  payload?: unknown;
+}
+
+export interface CanopyGraphEventsPage {
+  graph_id: string;
+  events: CanopyGraphEventRecord[];
+  next_since_id?: number;
+}
+
+export interface CanopyGraphRecord {
+  id: string;
+  name: string;
+  status: string;
+  workdir?: string | null;
+  archived?: boolean;
+  blocked?: boolean;
+  blocker?: string | null;
+  current_node?: string | null;
+  created_at?: string | null;
+  queue?: { id?: string; name?: string } | null;
+}
+
+export interface CanopyQueueRecord {
+  id: string;
+  name: string;
+}
+
+export interface CanopyActivityRecord {
+  id: string | number;
+  created_at?: number | string;
+  kind?: string;
+  message: string;
+  source?: string;
+  source_id?: string;
+  workdir?: string | null;
+}
+
+export interface CanopyKnowledgeRecord {
+  id: string;
+  title: string;
+  body: string;
+  kind?: string;
+  project_hash?: string | null;
+  via_project?: string | null;
+  via_relation?: string | null;
+  tags?: string[] | null;
+  importance?: string | null;
+  updated_at?: string | null;
+}
+
+export interface CanopyProjectContext {
+  activity: CanopyActivityRecord[];
+  project_knowledge: CanopyKnowledgeRecord[];
+}
+
+export interface DaemonStatus {
+  connected: boolean;
+  raw?: string;
+  version?: string;
+  port?: number;
+  error?: string;
+}
+
+interface JsonRpcSuccess {
+  jsonrpc: "2.0";
+  id: number;
+  result: unknown;
+}
+
+interface JsonRpcError {
+  jsonrpc: "2.0";
+  id: number;
+  error: { code: number; message: string };
+}
+
+export class CanopyClient {
+  private sessionId: string | undefined;
+  private nextId = 1;
+  private readonly home = os.homedir();
+
+  constructor(
+    private readonly logger: Logger,
+    private readonly port: number,
+  ) {}
+
+  get endpoint(): string {
+    return `http://127.0.0.1:${this.port}/mcp`;
+  }
+
+  async status(): Promise<DaemonStatus> {
+    try {
+      const text = await this.callToolText("agent", { action: "status" });
+      const version = text.match(/canopy v([\d.]+)/)?.[1];
+      const portMatch = text.match(/Port:\s*(\d+)/);
+      return {
+        connected: true,
+        raw: text,
+        version,
+        port: portMatch ? Number(portMatch[1]) : this.port,
+      };
+    } catch (err) {
+      return {
+        connected: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async searchProjects(query = ""): Promise<CanopyProjectRecord[]> {
+    const raw = await this.callToolJson("project", {
+      action: "search",
+      query,
+    });
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+    return raw.map((row) => {
+      const r = row as Record<string, unknown>;
+      return {
+        name: String(r.name ?? ""),
+        path: String(r.path ?? ""),
+        workdir_hash: String(r.workdir_hash ?? r.project_hash ?? ""),
+        description: (r.description as string | null | undefined) ?? null,
+        tags: (r.tags as string[] | null | undefined) ?? null,
+      };
+    });
+  }
+
+  async registerProject(projectPath: string): Promise<CanopyProjectRecord> {
+    const raw = (await this.callToolJson("project", {
+      action: "register",
+      path: projectPath,
+    })) as Record<string, unknown>;
+    return {
+      name: String(raw.name ?? path.basename(projectPath)),
+      path: String(raw.path ?? projectPath),
+      workdir_hash: String(raw.workdir_hash ?? ""),
+      description: null,
+      tags: null,
+    };
+  }
+
+  /**
+   * Canopy MCP has no unregister action yet. Remove the registry row from the
+   * local daemon database (same store `project search` reads).
+   */
+  async unregisterProject(projectHash: string): Promise<void> {
+    const dbPath = path.join(this.home, ".canopy", "background_agents.db");
+    if (!fs.existsSync(dbPath)) {
+      throw new Error(`Canopy database not found at ${dbPath}`);
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(
+        "python3",
+        [
+          "-c",
+          "import sqlite3,sys; conn=sqlite3.connect(sys.argv[1]); cur=conn.execute('DELETE from projects WHERE hash=?', (sys.argv[2],)); conn.commit(); print(cur.rowcount)",
+          dbPath,
+          projectHash,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d: Buffer) => {
+        stdout += d.toString();
+      });
+      child.stderr.on("data", (d: Buffer) => {
+        stderr += d.toString();
+      });
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code !== 0) {
+          reject(new Error(stderr || `unregister exited ${code}`));
+          return;
+        }
+        const deleted = Number(stdout.trim());
+        if (!deleted) {
+          reject(new Error(`No project registry row for hash ${projectHash}`));
+          return;
+        }
+        resolve();
+      });
+    });
+
+    try {
+      await this.callToolJson("intelligence_admin", {
+        action: "delete_node",
+        node_id: `project:${projectHash}`,
+      });
+    } catch (err) {
+      this.logger.debug(
+        "intelligence project node delete skipped",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  async deleteKnowledgeEntry(projectHash: string, entryId: string): Promise<void> {
+    if (!projectHash.trim() || !entryId.trim() || entryId.trim().startsWith("project:")) {
+      throw new Error("Invalid knowledge entry.");
+    }
+    await this.callToolJson("intelligence_admin", {
+      action: "delete_node",
+      node_id: entryId,
+      project_hash: projectHash,
+    });
+  }
+
+  async listSpecs(options?: {
+    workdir?: string;
+    status?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<CanopySpecRecord[]> {
+    const limit = options?.limit ?? 200;
+    const offset = options?.offset ?? 0;
+    const raw = (await this.callToolJson("spec", {
+      action: "list",
+      workdir: options?.workdir ?? null,
+      status: options?.status ?? null,
+      limit,
+      offset,
+      include_descriptions: false,
+    })) as { specs?: unknown[] };
+
+    const specs = Array.isArray(raw.specs) ? raw.specs : [];
+    return specs.map((row) => mapSpec(row));
+  }
+
+  async listAllSpecs(): Promise<CanopySpecRecord[]> {
+    const all: CanopySpecRecord[] = [];
+    let offset = 0;
+    const limit = 200;
+    for (;;) {
+      const page = await this.listSpecs({ limit, offset });
+      all.push(...page);
+      if (page.length < limit) {
+        break;
+      }
+      offset += limit;
+    }
+    return all;
+  }
+
+  async listGraphs(workdir?: string): Promise<CanopyGraphRecord[]> {
+    const raw = await this.callToolJson("graph", {
+      action: "list",
+      workdir: workdir ?? null,
+    });
+    const rows = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as { graphs?: unknown[] })?.graphs)
+        ? ((raw as { graphs: unknown[] }).graphs)
+        : [];
+    return rows.map((row) => {
+      const r = row as Record<string, unknown>;
+      const queue = r.queue as { id?: string; name?: string } | null | undefined;
+      return {
+        id: String(r.id ?? ""),
+        name: String(r.name ?? ""),
+        status: String(r.status ?? ""),
+        workdir: (r.workdir as string | null | undefined) ?? null,
+        archived: Boolean(r.archived),
+        blocked: Boolean(r.blocked),
+        blocker: (r.blocker as string | null | undefined) ?? null,
+        current_node: (r.current_node as string | null | undefined) ?? null,
+        created_at: (r.created_at as string | null | undefined) ?? null,
+        queue: queue
+          ? { id: queue.id, name: queue.name }
+          : null,
+      };
+    });
+  }
+
+  async listQueues(): Promise<CanopyQueueRecord[]> {
+    const raw = await this.callToolJson("queue", { action: "list" });
+    const rows = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as { queues?: unknown[] })?.queues)
+        ? ((raw as { queues: unknown[] }).queues)
+        : undefined;
+    if (!rows) throw new Error("Invalid queue list");
+    const seen = new Set<string>();
+    return rows.map((row) => {
+      const r = row as Record<string, unknown>;
+      if (typeof r?.id !== "string" || !r.id.trim() || seen.has(r.id)) {
+        throw new Error("Invalid queue ID");
+      }
+      seen.add(r.id);
+      return { id: r.id, name: String(r.name || r.id) };
+    });
+  }
+
+  async listQueueMembers(queueId: string): Promise<import("@shared/protocol").QueueMember[]> {
+    const raw = await this.callToolJson("queue", { action: "list", queue_id: queueId });
+    const queue = (raw as { queue?: { id?: unknown; total_members?: unknown; members?: unknown } })?.queue;
+    if (queue?.id !== queueId || !Array.isArray(queue.members) ||
+        queue.members.length !== queue.total_members) {
+      throw new Error("Incomplete or mismatched queue");
+    }
+    const seen = new Set<string>();
+    return queue.members.map((row) => {
+      const member = row as Record<string, unknown>;
+      if (typeof member?.id !== "string" || !member.id.trim() || seen.has(member.id) ||
+          typeof member.name !== "string" || typeof member.status !== "string") {
+        throw new Error("Invalid queue member");
+      }
+      seen.add(member.id);
+      return { id: member.id, name: member.name, status: member.status };
+    });
+  }
+
+  async reorderQueue(queueId: string, ids: string[]): Promise<void> {
+    await this.callToolJson("queue", { action: "reorder", queue_id: queueId, spec_ids: ids });
+  }
+
+  async queueRemoveSpec(queueId: string, specId: string): Promise<void> {
+    await this.callToolJson("queue", { action: "remove_spec", queue_id: queueId, spec_id: specId });
+  }
+
+  async reopenSkippedSpec(specId: string): Promise<void> {
+    await this.callToolText("spec_edit", {
+      action: "set_status",
+      spec_id: specId,
+      status: "pending",
+      reason: "Re-queue spec from Ops Backlog",
+    });
+  }
+
+  /** Add a standalone spec to a queue; membership keeps the graph binding intact. */
+  async queueAddSpec(queueId: string, specId: string): Promise<void> {
+    await this.callToolJson("queue", {
+      action: "add_spec",
+      queue_id: queueId,
+      spec_id: specId,
+    });
+  }
+
+  /**
+   * Launch a graph against a queue's pending specs.
+   * Returns daemon `execution_id` when present; never invents one.
+   */
+  async graphControlRun(
+    graphId: string,
+    options?: { queueId?: string; workdir?: string },
+  ): Promise<{ executionId?: string; status?: string; raw: unknown }> {
+    const raw = await this.callToolJson("graph_control", {
+      action: "run",
+      graph_id: graphId,
+      queue_id: options?.queueId ?? null,
+      workdir: options?.workdir ?? null,
+    });
+    const record =
+      raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    const nested =
+      record.execution && typeof record.execution === "object"
+        ? (record.execution as Record<string, unknown>)
+        : record.run && typeof record.run === "object"
+          ? (record.run as Record<string, unknown>)
+          : record;
+    // Only accept explicitly named execution_id — never treat a generic id as one.
+    const executionId =
+      typeof nested.execution_id === "string"
+        ? nested.execution_id
+        : typeof record.execution_id === "string"
+          ? record.execution_id
+          : undefined;
+    return {
+      executionId,
+      status:
+        typeof nested.status === "string"
+          ? nested.status
+          : typeof record.status === "string"
+            ? record.status
+            : undefined,
+      raw,
+    };
+  }
+
+  async graphControlPause(graphId: string, interrupt?: boolean): Promise<void> {
+    await this.callToolJson("graph_control", {
+      action: "pause",
+      graph_id: graphId,
+      interrupt: interrupt ?? null,
+    });
+  }
+
+  async graphControlContinue(
+    graphId: string,
+    mode: "retry_current_node" | "skip_next_spec" | "run_from_node",
+    options?: { nodeId?: string; specId?: string },
+  ): Promise<void> {
+    await this.callToolJson("graph_control", {
+      action: "continue",
+      graph_id: graphId,
+      mode,
+      node_id: options?.nodeId ?? null,
+      spec_id: options?.specId ?? null,
+    });
+  }
+
+  async graphControlReset(
+    graphId: string,
+    options?: { specs?: string[]; clearNotes?: boolean },
+  ): Promise<void> {
+    await this.callToolJson("graph_control", {
+      action: "reset",
+      graph_id: graphId,
+      specs: options?.specs ?? null,
+      clear_notes: options?.clearNotes ?? false,
+    });
+  }
+
+  async getSpec(specId: string): Promise<CanopySpecRecord> {
+    const raw = await this.callToolJson("spec", {
+      action: "get",
+      spec_id: specId,
+    });
+    return mapSpec(raw);
+  }
+
+  async getSpecNotes(specId: string): Promise<CanopySpecNoteRecord[]> {
+    const raw = await this.callToolJson("spec", {
+      action: "notes",
+      spec_id: specId,
+    });
+    const rows = Array.isArray(raw) ? raw : [];
+    return rows.map((row) => {
+      const r = row as Record<string, unknown>;
+      return {
+        owner_id: (r.owner_id as string | null | undefined) ?? null,
+        owner_kind: (r.owner_kind as string | null | undefined) ?? null,
+        owner_name: (r.owner_name as string | null | undefined) ?? null,
+        author_model: (r.author_model as string | null | undefined) ?? null,
+        author_platform:
+          (r.author_platform as string | null | undefined) ?? null,
+        body: String(r.body ?? ""),
+        updated_at: (r.updated_at as string | null | undefined) ?? null,
+      };
+    });
+  }
+
+  async getGraph(graphId: string): Promise<CanopyGraphDetail> {
+    const raw = (await this.callToolJson("graph", {
+      action: "get",
+      graph_id: graphId,
+    })) as Record<string, unknown>;
+
+    const queue = raw.queue as { id?: string; name?: string } | null | undefined;
+    const graphDoc = (raw.graph as Record<string, unknown> | undefined) ?? raw;
+    const nodesRaw = Array.isArray(graphDoc.nodes)
+      ? graphDoc.nodes
+      : Array.isArray(raw.nodes)
+        ? raw.nodes
+        : [];
+    const edgesRaw = Array.isArray(graphDoc.edges)
+      ? graphDoc.edges
+      : Array.isArray(raw.edges)
+        ? raw.edges
+        : [];
+
+    const specsRaw = Array.isArray(raw.specs) ? raw.specs : [];
+    return {
+      id: String(raw.id ?? graphDoc.id ?? graphId),
+      active_execution_id: typeof raw.active_execution_id === "string" ? raw.active_execution_id : undefined,
+      name: String(raw.name ?? ""),
+      status: String(raw.status ?? ""),
+      workdir: (raw.workdir as string | null | undefined) ?? null,
+      archived: Boolean(raw.archived),
+      blocked: Boolean(raw.blocked),
+      blocker: (raw.blocker as string | null | undefined) ?? null,
+      current_node: (raw.current_node as string | null | undefined) ?? null,
+      created_at: (raw.created_at as string | null | undefined) ?? null,
+      queue: queue ? { id: queue.id, name: queue.name } : null,
+      specs: specsRaw.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          id: String(r.id ?? ""),
+          status: String(r.status ?? ""),
+          name: typeof r.name === "string" ? r.name : undefined,
+          code: (r.code as string | null | undefined) ?? null,
+          current_node: (r.current_node as string | null | undefined) ?? null,
+        };
+      }).filter((s) => s.id),
+      nodes: nodesRaw.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          id: String(r.id ?? ""),
+          name: String(r.name ?? ""),
+          kind: String(r.kind ?? "other"),
+          position: (r.position as number | null | undefined) ?? null,
+          config: (r.config as Record<string, unknown> | null | undefined) ?? null,
+          infra_config:
+            (r.infra_config as Record<string, unknown> | null | undefined) ??
+            null,
+        };
+      }),
+      edges: edgesRaw.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          id: String(r.id ?? `${r.from_node}->${r.to_node}`),
+          from_node: String(r.from_node ?? r.from ?? ""),
+          to_node: String(r.to_node ?? r.to ?? ""),
+          condition: (r.condition as string | null | undefined) ?? "always",
+        };
+      }),
+    };
+  }
+
+  async getNodeRun(runId: string) {
+    const raw = await this.callToolJson("graph", { action: "node_run", run_id: runId });
+    if (raw === null || raw === "") return undefined;
+    if (typeof raw !== "object") throw new Error("Invalid attempt response");
+    const data = "run" in raw ? raw.run : "node_run" in raw ? raw.node_run : raw;
+    if (data === null) return undefined;
+    const row = data as Record<string, unknown>;
+    if (row.id !== runId) throw new Error("Unexpected attempt ID");
+    return {
+      id: runId,
+      session_id: typeof row.session_id === "string" ? row.session_id : undefined,
+      node_id: row.node_id,
+      graph_id: row.graph_id,
+      execution_id: row.execution_id,
+      input: row.input,
+      prompt: typeof row.prompt === "string" ? row.prompt : undefined,
+      platform: typeof row.platform === "string" ? row.platform.trim() : undefined,
+      output: row.output ?? row.partial_output,
+      result: row.result,
+      summary: typeof row.summary === "string" ? row.summary : undefined,
+      error: row.error,
+      blocker: row.blocker,
+    };
+  }
+
+  async listGraphNodeRuns(
+    graphId: string,
+    options?: {
+      specId?: string;
+      nodeId?: string;
+      limit?: number;
+      offset?: number;
+      compact?: boolean;
+    },
+  ): Promise<CanopyNodeRunsPage> {
+    const raw = (await this.callToolJson("graph", {
+      action: "node_runs",
+      graph_id: graphId,
+      spec_id: options?.specId ?? null,
+      node_id: options?.nodeId ?? null,
+      limit: options?.limit ?? 50,
+      offset: options?.offset ?? 0,
+      compact: options?.compact ?? false,
+    })) as Record<string, unknown>;
+
+    if (!Array.isArray(raw?.runs)) throw new Error("Invalid graph attempts response");
+    const runsRaw = raw.runs;
+    return {
+      graph_id: String(raw.graph_id ?? graphId),
+      total: Number(raw.total ?? runsRaw.length),
+      omitted: typeof raw.omitted === "number" ? raw.omitted : undefined,
+      truncated: Boolean(raw.truncated),
+      runs: runsRaw.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          id: String(r.id ?? ""),
+          node_id: String(r.node_id ?? ""),
+          node_name: String(r.node_name ?? ""),
+          status: String(r.status ?? ""),
+          iteration: (r.iteration as number | null | undefined) ?? null,
+          spec_id: (r.spec_id as string | null | undefined) ?? null,
+          started_at: (r.started_at as string | null | undefined) ?? null,
+          completed_at: (r.completed_at as string | null | undefined) ?? null,
+          model: (r.model as string | null | undefined) ?? null,
+          platform: typeof r.platform === "string" ? r.platform.trim() : null,
+          error: (r.error as string | null | undefined) ?? null,
+          summary: (r.summary as string | null | undefined) ?? null,
+          graph_id: typeof r.graph_id === "string" ? r.graph_id : undefined,
+          session_id: typeof r.session_id === "string" ? r.session_id : undefined,
+          execution_id: typeof r.execution_id === "string" ? r.execution_id : undefined,
+          blocker: r.blocker,
+          result: r.result,
+          input: r.input,
+          prompt: typeof r.prompt === "string" ? r.prompt : undefined,
+          output: r.output ?? r.partial_output,
+        };
+      }),
+    };
+  }
+
+  async listGraphEvents(
+    graphId: string,
+    options?: {
+      limit?: number;
+      sinceId?: number;
+      includePayload?: boolean;
+      kinds?: string[];
+      specId?: string;
+    },
+  ): Promise<CanopyGraphEventsPage> {
+    const raw = (await this.callToolJson("graph", {
+      action: "events",
+      graph_id: graphId,
+      limit: options?.limit ?? 100,
+      since_id: options?.sinceId ?? null,
+      include_payload: options?.includePayload ?? true,
+      kinds: options?.kinds ?? null,
+      spec_id: options?.specId ?? null,
+    })) as Record<string, unknown>;
+
+    const eventsRaw = Array.isArray(raw.events) ? raw.events : [];
+    return {
+      graph_id: String(raw.graph_id ?? graphId),
+      next_since_id:
+        typeof raw.next_since_id === "number" ? raw.next_since_id : undefined,
+      events: eventsRaw.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          id: (r.id as string | number | undefined) ?? "",
+          kind: String(r.kind ?? "event"),
+          message: String(r.message ?? ""),
+          created_at: (r.created_at as string | null | undefined) ?? null,
+          node_name: (r.node_name as string | null | undefined) ?? null,
+          spec_name: (r.spec_name as string | null | undefined) ?? null,
+          node_run_id: typeof r.node_run_id === "string" ? r.node_run_id : undefined,
+          payload: r.payload,
+        };
+      }),
+    };
+  }
+
+  async getProjectContext(
+    projectHash: string,
+    scope: "light" | "full" = "light",
+  ): Promise<CanopyProjectContext> {
+    const raw = (await this.callToolJson("intelligence_get_context", {
+      scope,
+      project_hash: projectHash,
+    })) as Record<string, unknown>;
+
+    const activityRaw = Array.isArray(raw.activity) ? raw.activity : [];
+    const knowledgeRaw = raw.project_knowledge;
+    if (!Array.isArray(knowledgeRaw)) {
+      throw new Error("Invalid project knowledge response");
+    }
+
+    return {
+      activity: activityRaw.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          id: (r.id as string | number | undefined) ?? "",
+          created_at: r.created_at as number | string | undefined,
+          kind: r.kind as string | undefined,
+          message: String(r.message ?? ""),
+          source: r.source as string | undefined,
+          source_id: r.source_id as string | undefined,
+          workdir: (r.workdir as string | null | undefined) ?? null,
+        };
+      }),
+      project_knowledge: knowledgeRaw.map((row) => mapKnowledge(row)),
+    };
+  }
+
+  async searchKnowledge(
+    projectHash: string,
+    query: string,
+    options?: { kind?: string; limit?: number },
+  ): Promise<CanopyKnowledgeRecord[]> {
+    const raw = await this.callToolJson("intelligence_search", {
+      query,
+      project_hash: projectHash,
+      kind: options?.kind ?? null,
+      limit: options?.limit ?? 50,
+    });
+    const rows = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as { results?: unknown[] })?.results)
+        ? ((raw as { results: unknown[] }).results)
+        : Array.isArray((raw as { nodes?: unknown[] })?.nodes)
+          ? ((raw as { nodes: unknown[] }).nodes)
+          : [];
+    return rows.map((row) => mapKnowledge(row));
+  }
+
+  resetSession(): void {
+    this.sessionId = undefined;
+  }
+
+  private readToken(): string {
+    const tokenPath = path.join(this.home, ".canopy", "daemon.token");
+    if (!fs.existsSync(tokenPath)) {
+      throw new Error(`Missing daemon token at ${tokenPath}`);
+    }
+    return fs.readFileSync(tokenPath, "utf8").trim();
+  }
+
+  private async ensureSession(): Promise<string> {
+    if (this.sessionId) {
+      return this.sessionId;
+    }
+
+    const { sessionId } = await this.rpc(
+      {
+        jsonrpc: "2.0",
+        id: this.nextId++,
+        method: "initialize",
+        params: {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "canopy-ext", version: "0.1.0" },
+        },
+      },
+      { requireSessionHeader: true },
+    );
+
+    if (!sessionId) {
+      throw new Error("Canopy MCP did not return mcp-session-id");
+    }
+    this.sessionId = sessionId;
+
+    await this.rpc(
+      {
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+      },
+      { sessionId: this.sessionId, allowEmpty: true },
+    );
+
+    return this.sessionId;
+  }
+
+  private async callToolText(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<string> {
+    const result = await this.callToolRaw(name, args);
+    return extractText(result);
+  }
+
+  private async callToolJson(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    const text = await this.callToolText(name, args);
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      return text;
+    }
+  }
+
+  private async callToolRaw(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    const sessionId = await this.ensureSession();
+    try {
+      const { body } = await this.rpc(
+        {
+          jsonrpc: "2.0",
+          id: this.nextId++,
+          method: "tools/call",
+          params: { name, arguments: args },
+        },
+        { sessionId },
+      );
+      const result = (body as JsonRpcSuccess).result as {
+        content?: Array<{ type: string; text?: string }>;
+        isError?: boolean;
+      };
+      if (result?.isError) {
+        throw new Error(extractText(result) || `Tool ${name} failed`);
+      }
+      return result;
+    } catch (err) {
+      this.sessionId = undefined;
+      throw err;
+    }
+  }
+
+  private async rpc(
+    payload: Record<string, unknown>,
+    options: {
+      sessionId?: string;
+      requireSessionHeader?: boolean;
+      allowEmpty?: boolean;
+    } = {},
+  ): Promise<{ sessionId?: string; body: unknown }> {
+    const token = this.readToken();
+    const response = await fetch(this.endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "x-canopy-agent-id": "canopy-ext",
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        ...(options.sessionId
+          ? { "mcp-session-id": options.sessionId }
+          : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const sessionId =
+      response.headers.get("mcp-session-id") ?? options.sessionId ?? undefined;
+
+    if (options.requireSessionHeader && !sessionId) {
+      throw new Error(`Canopy MCP initialize failed (${response.status})`);
+    }
+
+    const raw = await response.text();
+    if (options.allowEmpty && (response.status === 202 || !raw.trim())) {
+      return { sessionId, body: null };
+    }
+
+    if (!response.ok) {
+      throw new Error(`Canopy MCP HTTP ${response.status}: ${raw.slice(0, 200)}`);
+    }
+
+    const message = parseSseJsonRpc(raw);
+    if (!message) {
+      if (options.allowEmpty) {
+        return { sessionId, body: null };
+      }
+      throw new Error(`Unexpected MCP response: ${raw.slice(0, 200)}`);
+    }
+
+    if ("error" in message && message.error) {
+      throw new Error(message.error.message);
+    }
+
+    return { sessionId, body: message };
+  }
+}
+
+function mapSpec(row: unknown): CanopySpecRecord {
+  const r = row as Record<string, unknown>;
+  return {
+    id: String(r.id ?? ""),
+    name: String(r.name ?? ""),
+    status: String(r.status ?? ""),
+    workdir: (r.workdir as string | null | undefined) ?? null,
+    graph_id: (r.graph_id as string | null | undefined) ?? null,
+    code: (r.code as string | null | undefined) ?? null,
+    scope: (r.scope as string | null | undefined) ?? null,
+    type: (r.type as string | null | undefined) ?? null,
+    description: (r.description as string | null | undefined) ?? null,
+    commit_message: (r.commit_message as string | null | undefined) ?? null,
+  };
+}
+
+function mapKnowledge(row: unknown): CanopyKnowledgeRecord {
+  const r = row as Record<string, unknown>;
+  return {
+    id: String(r.id ?? ""),
+    title: String(r.title ?? ""),
+    body: String(r.body ?? ""),
+    kind: r.kind as string | undefined,
+    project_hash: (r.project_hash as string | null | undefined) ?? null,
+    via_project: (r.via_project as string | null | undefined) ?? null,
+    via_relation: (r.via_relation as string | null | undefined) ?? null,
+    tags: (r.tags as string[] | null | undefined) ?? null,
+    importance: (r.importance as string | null | undefined) ?? null,
+    updated_at: (r.updated_at as string | null | undefined) ?? null,
+  };
+}
+
+function extractText(result: unknown): string {
+  if (!result || typeof result !== "object") {
+    return String(result ?? "");
+  }
+  const content = (result as { content?: Array<{ type: string; text?: string }> })
+    .content;
+  if (!Array.isArray(content)) {
+    return JSON.stringify(result);
+  }
+  return content
+    .filter((c) => c.type === "text" && typeof c.text === "string")
+    .map((c) => c.text as string)
+    .join("\n");
+}
+
+function parseSseJsonRpc(raw: string): JsonRpcSuccess | JsonRpcError | undefined {
+  const lines = raw.split(/\r?\n/);
+  for (const line of lines) {
+    if (!line.startsWith("data:")) {
+      continue;
+    }
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(data) as JsonRpcSuccess | JsonRpcError;
+      if (parsed && typeof parsed === "object" && "jsonrpc" in parsed) {
+        return parsed;
+      }
+    } catch {
+      // keep scanning
+    }
+  }
+
+  try {
+    return JSON.parse(raw) as JsonRpcSuccess | JsonRpcError;
+  } catch {
+    return undefined;
+  }
+}

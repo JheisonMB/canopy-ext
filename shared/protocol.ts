@@ -1,0 +1,931 @@
+/** Shared contracts between Extension Host and Webview UI. Zero runtime deps. */
+
+export type WebviewKind = "panel" | "chat";
+
+export type ChatScope =
+  | { kind: "general"; chatId?: string }
+  | { kind: "context"; contextId: string; label: string; chatId?: string }
+  | { kind: "item"; itemId: string; label: string; chatId?: string };
+
+export type ToolCallStatus =
+  | "pending"
+  | "running"
+  | "awaiting_approval"
+  | "completed"
+  | "failed"
+  | "denied";
+
+export interface ToolCallRecord {
+  id: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  status: ToolCallStatus;
+  result?: string;
+  error?: string;
+}
+
+export type ChatRole = "user" | "assistant" | "system" | "tool";
+
+/** Persisted / transcript attachment metadata (no raw base64 blobs). */
+export interface ChatAttachmentMeta {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  kind: "image" | "text";
+  /** Small data-URL preview for images when under the preview cap. */
+  previewDataUrl?: string;
+}
+
+/** One-shot payload from webview → host on send (cleared after materialize). */
+export interface ChatAttachmentPayload {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  base64: string;
+}
+
+export interface ChatMessage {
+  interrupted?: boolean;
+  id: string;
+  role: ChatRole;
+  content: string;
+  timestamp: number;
+  toolCalls?: ToolCallRecord[];
+  /** AI provider that produced this assistant message, when applicable. */
+  provider?: string;
+  /** User-message attachments (metadata + optional small preview only). */
+  attachments?: ChatAttachmentMeta[];
+}
+
+export interface ChatThreadSummary {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  busy: boolean;
+  /** Parent and chat identity for this thread. */
+  scope?: ChatScope;
+}
+
+export type AiProviderChoice = "auto" | "cursor" | "codex";
+
+export interface AiModelOption {
+  id: string;
+  label: string;
+}
+
+export interface AiProviderOption {
+  id: AiProviderChoice;
+  label: string;
+  available: boolean;
+}
+
+export interface AiProviderStatus {
+  enabled: boolean;
+  configuredProvider: AiProviderChoice;
+  activeProvider?: string;
+  autoFallback: boolean;
+  notice?: string;
+  selectedModel: string;
+  providers: AiProviderOption[];
+  models: AiModelOption[];
+  modelsLoading?: boolean;
+  modelsError?: string;
+}
+
+export interface CanopyItem {
+  id: string;
+  label: string;
+  description?: string;
+  children?: CanopyItem[];
+}
+
+export type ProjectOverviewStatus = "active" | "queued" | "idle" | "offline";
+
+export interface ProjectOverviewCounts {
+  active: number;
+  queued: number;
+  done: number;
+  failed: number;
+  skipped: number;
+  total: number;
+}
+
+export interface ProjectOverviewSpec {
+  id: string;
+  code?: string;
+  name: string;
+  scope?: string;
+  status: string;
+  graphId?: string;
+  graphName?: string;
+}
+
+export interface ProjectOverviewScopeCount {
+  scope: string;
+  count: number;
+}
+
+export interface ProjectOverviewGraph {
+  id: string;
+  name: string;
+  status: string;
+  queueId?: string;
+  queueName?: string;
+  currentNode?: string;
+  /** Null when resolution was attempted but no safe label was found. */
+  currentNodeName?: string | null;
+  blocked: boolean;
+  blocker?: string;
+  createdAt?: string;
+}
+
+export interface ProjectOverviewQueue {
+  id: string;
+  name: string;
+  graphName?: string;
+}
+
+export interface ProjectOverviewActivity {
+  id: string;
+  when: string;
+  source: string;
+  message: string;
+  kind?: string;
+}
+
+export interface ProjectOverviewSignal {
+  id: string;
+  title: string;
+  body: string;
+}
+
+export interface QueueMember {
+  id: string;
+  name: string;
+  status: string;
+}
+
+/** Terminal failure — Backlog Failed band; still leaves the active Queue. */
+export function isFailedSpec(status: string): boolean {
+  return status === "failed";
+}
+
+/** Success-terminal only — Backlog Done band (never includes failed). */
+export function isDoneSpec(status: string): boolean {
+  return status === "completed";
+}
+
+// Skipping ends queue membership but leaves the work in the Backlog.
+// Failed also leaves the Queue and lands in Failed, not Done.
+export function isTerminalSpec(status: string): boolean {
+  return isDoneSpec(status) || isFailedSpec(status) || status === "skipped";
+}
+
+/** Daemon add_spec refusal tied to terminal/non-pending status — reopen then retry once. */
+export function isStatusRefusal(message: string): boolean {
+  // Transport errors such as "connection failed" and HTTP status codes aren't spec states.
+  return /\b(?:status|state)\s*(?:is|=|:)?\s*["']?(?:failed|completed|terminal|skipped)\b/i.test(message) ||
+    /\b(?:failed|completed|terminal|skipped) specs?\b/i.test(message) ||
+    /\bspec (?:must be pending|is (?:not pending|failed|completed|terminal|skipped))\b|\bonly pending specs?\b/i.test(message);
+}
+
+export type CleanupRetry = Pick<QueueChange, "projectHash" | "queueId" | "specId">;
+
+export interface QueueChange {
+  projectHash: string;
+  queueId: string;
+  requestId: string;
+  graphId?: string;
+  action: "add" | "move";
+  specId: string;
+  expected: string[];
+  beforeSpecId: string | null;
+}
+
+type QueueIdentity = Pick<QueueChange, "projectHash" | "queueId" | "requestId">;
+export type QueueRemove = QueueIdentity & Pick<QueueChange, "specId" | "expected"> & { action: "remove" };
+export type QueueRequest = QueueChange | QueueRemove | (QueueIdentity & {
+  action: "start" | "stop";
+  graphId: string;
+  preferredId?: string;
+  specId?: never;
+});
+
+export function orderedGraphs(graphs: ProjectOverviewGraph[]) {
+  const priority = (g: ProjectOverviewGraph) =>
+    Number(["running", "blocked"].includes(effectiveGraphStatus(g.status, g.blocked)));
+  return [...graphs].sort((a, b) => priority(b) - priority(a) || a.name.localeCompare(b.name));
+}
+
+export function queueProcessor(snapshot: ProjectOverviewSnapshot, preferredId?: string) {
+  const id = snapshot.queues[0]?.id;
+  if (!id || snapshot.graphsUnavailable) return;
+  const matches = orderedGraphs(snapshot.graphs.filter(g => g.queueId === id));
+  return matches.find(g => g.id === preferredId) ?? matches[0];
+}
+
+export function processorBusy(graph: Pick<ProjectOverviewGraph, "status" | "blocked">) {
+  return isBusyGraphStatus(graph.status, graph.blocked) ||
+    /^(blocked|pausing|pause[_ -]pending)$/i.test(graph.status);
+}
+
+export function queueRemovalBlockReason(snapshot: ProjectOverviewSnapshot, specId: string) {
+  const head = snapshot.members?.find(member => !isTerminalSpec(member.status));
+  if (head?.id !== specId) return;
+  if (snapshot.graphsUnavailable) return "Refresh to check queue status";
+  if (snapshot.graphs.some(graph => graph.queueId === snapshot.queues[0]?.id && processorBusy(graph))) {
+    return "Stop the queue before removing the first item";
+  }
+}
+
+export type QueueUpdate = QueueIdentity & {
+  action?: QueueRequest["action"];
+  specId?: string;
+  pending: boolean;
+  error?: string;
+};
+
+export interface ProjectOverviewSnapshot {
+  specsUnavailable?: boolean;
+  graphsUnavailable?: boolean;
+  queueError?: string;
+  members?: QueueMember[];
+  clearingId?: string;
+  removalFailures?: { id: string; error: string; attempt: number }[];
+  projectHash: string;
+  name: string;
+  path: string;
+  status: ProjectOverviewStatus;
+  daemonLabel: string;
+  callout?: string;
+  counts: ProjectOverviewCounts;
+  specs: ProjectOverviewSpec[];
+  specsByScope: ProjectOverviewScopeCount[];
+  graphs: ProjectOverviewGraph[];
+  queues: ProjectOverviewQueue[];
+  activity: ProjectOverviewActivity[];
+  signalsUnavailable?: boolean;
+  signals: ProjectOverviewSignal[];
+  updatedAt: number;
+}
+
+export type WorkspaceTabId =
+  | "dashboard"
+  | "backlog"
+  | "graph"
+  | "knowledge"
+  | "events";
+
+export interface SpecNote {
+  id: string;
+  author: string;
+  kind: string;
+  when: string;
+  summary: string;
+  body: string;
+}
+
+export interface SpecSection {
+  id: string;
+  title: string;
+  body: string;
+}
+
+/** Project graph a spec can run/queue against (FEAT-5 / FEAT-7). */
+export interface SpecRunGraphOption {
+  id: string;
+  name: string;
+  status: string;
+  queueId?: string;
+  queueName?: string;
+  blocked: boolean;
+  /** True when graph is actively executing another run. */
+  busy: boolean;
+  /** Reason Run now is disabled; omit when eligible. */
+  runDisabledReason?: string;
+  /** Reason Add to queue is disabled; omit when eligible. */
+  queueDisabledReason?: string;
+}
+
+/**
+ * One graph-level execution. `id` is daemon-minted only — never synthesize
+ * client-side. Missing `id` means legacy / unknown binding.
+ */
+export interface GraphExecution {
+  id?: string;
+  graphId: string;
+  graphName?: string;
+  specId?: string;
+  specCode?: string;
+  specName?: string;
+  status: string;
+  startedAt?: string;
+  completedAt?: string;
+  queueId?: string;
+  revision?: string;
+  attemptCount: number;
+  attemptIds: string[];
+}
+
+export interface SpecDetail {
+  id: string;
+  code?: string;
+  name: string;
+  status: string;
+  scope?: string;
+  type?: string;
+  workdir?: string;
+  graphId?: string;
+  graphName?: string;
+  commitMessage?: string;
+  description: string;
+  sections: SpecSection[];
+  notes: SpecNote[];
+  /** Project-scoped graphs for Run / Queue controls. */
+  projectGraphs?: SpecRunGraphOption[];
+  /** Executions that ran this spec, newest first. */
+  linkedExecutions?: GraphExecution[];
+}
+
+export interface KnowledgeEntry {
+  linkedFromAnotherProject?: boolean;
+  id: string;
+  title: string;
+  body: string;
+  kind: string;
+  tags: string[];
+  importance?: string;
+  updatedAt?: string;
+}
+
+export interface NodeRunEntry {
+  id: string;
+  graphId: string;
+  graphName?: string;
+  nodeId: string;
+  nodeName: string;
+  nodeKind?: string;
+  specId?: string;
+  specCode?: string;
+  specName?: string;
+  /** Daemon execution id when present; never invent one. */
+  executionId?: string;
+  status: string;
+  iteration: number;
+  durationMs?: number;
+  startedAt?: string;
+  completedAt?: string;
+  verdict?: string;
+  summary?: string;
+  error?: string;
+}
+
+export type GraphEventLevel = "info" | "success" | "warning" | "error";
+
+export interface GraphEventEntry {
+  id: string;
+  graphId: string;
+  kind: string;
+  level: GraphEventLevel;
+  timestamp: string;
+  when: string;
+  specId?: string;
+  specCode?: string;
+  nodeName?: string;
+  summary: string;
+  payloadJson?: string;
+}
+
+export interface ProjectEventsSnapshot {
+  projectHash: string;
+  graphId?: string;
+  graphName?: string;
+  events: GraphEventEntry[];
+  updatedAt: number;
+}
+
+export type GraphNodeKind = "agent" | "check" | "quorum" | "parallel" | "other";
+
+export interface GraphDagNode {
+  id: string;
+  label: string;
+  kind: GraphNodeKind;
+  position?: number;
+  model?: string;
+  platform?: string;
+  command?: string;
+  retries?: number;
+  lastStatus?: string;
+  lastDurationMs?: number;
+  lastDurationLabel?: string;
+}
+
+export interface GraphDagEdge {
+  id: string;
+  from: string;
+  to: string;
+  condition: string;
+  isBackEdge?: boolean;
+}
+
+export interface GraphTopology {
+  projectHash: string;
+  graphId: string;
+  name: string;
+  status: string;
+  queueName?: string;
+  nodeCount: number;
+  edgeCount: number;
+  runCount: number;
+  createdAt?: string;
+  nodes: GraphDagNode[];
+  edges: GraphDagEdge[];
+  updatedAt: number;
+}
+
+export interface ProjectKnowledgeSnapshot {
+  projectHash: string;
+  error?: string;
+  entries: KnowledgeEntry[];
+  updatedAt: number;
+}
+
+export interface MembershipChange {
+  action: "add" | "up" | "down" | "remove";
+  specId: string;
+  expected: string[];
+}
+
+export interface QueuesRequest {
+  projectHash: string;
+  requestId: string;
+  queueId?: string;
+  change?: MembershipChange;
+}
+
+export interface QueuesData {
+  queues: { id: string; name: string }[];
+  selected?: string;
+  members: QueueMember[];
+  candidates: { id: string; name: string }[];
+  candidateError?: string;
+}
+
+export interface QueuesResult extends Omit<QueuesRequest, "change"> {
+  data?: QueuesData;
+  error?: string;
+  cancelled?: boolean;
+}
+
+interface KnowledgeRemoval {
+  projectHash: string;
+  entryId: string;
+  requestId: string;
+}
+
+export type ExtToWebviewMessage =
+  | (KnowledgeRemoval & { type: "knowledgeRemovalResult"; status: "removed" | "cancelled" | "refused" | "failed" })
+  | { type: "queuesResult"; result: QueuesResult }
+  | (ConversationScope & { type: "conversationPage"; page?: ConversationPage; error?: string; retryDelete?: boolean })
+  | (StepScope & { type: "stepSnapshot"; snapshot?: StepSnapshot; error?: string })
+  | { type: "init"; view: WebviewKind; scope?: ChatScope; item?: CanopyItem }
+  | { type: "stateUpdated"; items: CanopyItem[] }
+  | { type: "itemUpdated"; item: CanopyItem }
+  | { type: "queueResult"; update: QueueUpdate }
+  | { type: "overviewFailed"; projectHash: string; error: string }
+  | { type: "projectOverview"; overview: ProjectOverviewSnapshot }
+  | {
+      type: "specDetail";
+      projectHash: string;
+      spec: SpecDetail;
+    }
+  | {
+      type: "projectKnowledge";
+      knowledge: ProjectKnowledgeSnapshot;
+    }
+  | {
+      type: "projectEvents";
+      events: ProjectEventsSnapshot;
+    }
+  | {
+      type: "workspaceLoading";
+      projectHash: string;
+      tab: WorkspaceTabId | "specDetail";
+      loading: boolean;
+    }
+  | { type: "chatStorage"; scope: ChatScope; error?: "read" | "write" }
+  | {
+      type: "chatList";
+      scope: ChatScope;
+      threads: ChatThreadSummary[];
+      activeChatId: string;
+    }
+  | { type: "chatHistory"; scope: ChatScope; messages: ChatMessage[] }
+  | { type: "chatMessage"; scope: ChatScope; message: ChatMessage }
+  | { type: "chatChunk"; scope: ChatScope; messageId: string; chunk: string }
+  | { type: "chatBusy"; scope: ChatScope; chatId: string; busy: boolean }
+  | { type: "toolCallUpdated"; scope: ChatScope; toolCall: ToolCallRecord }
+  | { type: "scopeChanged"; scope: ChatScope | null }
+  | { type: "aiStatus"; status: AiProviderStatus }
+  | {
+      type: "sendChatResult";
+      scope: ChatScope;
+      ok: boolean;
+      error?: string;
+    }
+  | {
+      type: "clipboardUrisResolved";
+      requestId: string;
+      files: ClipboardUriFileResult[];
+    }
+  | {
+      type: "specActionResult";
+      projectHash: string;
+      specId: string;
+      action: "run" | "queue";
+      ok: boolean;
+      message: string;
+      graphId?: string;
+      queueId?: string;
+      /** Present only when the daemon returns a durable execution id. */
+      executionId?: string;
+    }
+  | { type: "error"; message: string };
+
+export type ClipboardUriFileResult =
+  | {
+      ok: true;
+      name: string;
+      mime: string;
+      size: number;
+      base64: string;
+    }
+  | { ok: false; path: string; error: string };
+
+export type WebviewToExtMessage =
+  | (KnowledgeRemoval & { type: "removeKnowledgeEntry" })
+  | { type: "manageQueues"; request: QueuesRequest }
+  | (ConversationScope & { type: "readConversation" | "deleteConversation"; beforeSeq?: number; afterSeq?: number })
+  | (StepScope & { type: "readSteps"; attemptId?: string; historyLimit?: number })
+
+  | { type: "closeSteps"; generation: string }
+  | { type: "ready" }
+  | { type: "selectItem"; itemId: string }
+  | { type: "retryRemoval"; retry: CleanupRetry }
+  | { type: "changeQueue"; change: QueueRequest }
+  | { type: "refreshOverview"; projectHash: string }
+  | {
+      type: "requestTabData";
+      projectHash: string;
+      tab: WorkspaceTabId;
+      graphId?: string;
+    }
+  | {
+      type: "requestSpecDetail";
+      projectHash: string;
+      specId: string;
+    }
+  | {
+      type: "runSpecNow";
+      projectHash: string;
+      specId: string;
+      graphId: string;
+      queueId: string;
+    }
+  | {
+      type: "queueSpec";
+      projectHash: string;
+      specId: string;
+      graphId: string;
+      queueId: string;
+    }
+  | { type: "runAction"; action: string; args?: Record<string, unknown> }
+  | {
+      type: "sendChat";
+      scope: ChatScope;
+      text: string;
+      attachments?: ChatAttachmentPayload[];
+    }
+  | {
+      type: "resolveClipboardUris";
+      requestId: string;
+      uris: string[];
+    }
+  | { type: "stopChat"; scope: ChatScope }
+  | { type: "createChat"; scope: ChatScope }
+  | { type: "retryChats"; scope: ChatScope }
+  | { type: "deleteChat"; scope: ChatScope; chatId: string }
+  | { type: "closeOtherChats"; scope: ChatScope }
+  | { type: "selectChat"; scope: ChatScope; chatId: string }
+  | { type: "setAiProvider"; provider: AiProviderChoice }
+  | { type: "setAiModel"; model: string }
+  | { type: "refreshModels" }
+  | { type: "approveToolCall"; scope: ChatScope; toolCallId: string }
+  | { type: "denyToolCall"; scope: ChatScope; toolCallId: string }
+  | { type: "log"; level: "info" | "warn" | "error"; message: string };
+
+export function chatParentKey(scope: ChatScope): string {
+  switch (scope.kind) {
+    case "general":
+      return "general";
+    case "context":
+      return `context:${scope.contextId}`;
+    case "item":
+      return `item:${scope.itemId}`;
+  }
+}
+
+export function chatScopeKey(scope: ChatScope): string {
+  const parent = chatParentKey(scope);
+  return scope.chatId ? `${parent}:${scope.chatId}` : parent;
+}
+
+export function withChatId(scope: ChatScope, chatId: string): ChatScope {
+  switch (scope.kind) {
+    case "general":
+      return { kind: "general", chatId };
+    case "context":
+      return {
+        kind: "context",
+        contextId: scope.contextId,
+        label: scope.label,
+        chatId,
+      };
+    case "item":
+      return {
+        kind: "item",
+        itemId: scope.itemId,
+        label: scope.label,
+        chatId,
+      };
+  }
+}
+
+export function withoutChatId(scope: ChatScope): ChatScope {
+  switch (scope.kind) {
+    case "general":
+      return { kind: "general" };
+    case "context":
+      return {
+        kind: "context",
+        contextId: scope.contextId,
+        label: scope.label,
+      };
+    case "item":
+      return { kind: "item", itemId: scope.itemId, label: scope.label };
+  }
+}
+
+export function isExtToWebviewMessage(value: unknown): value is ExtToWebviewMessage {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "type" in value &&
+    typeof (value as { type: unknown }).type === "string"
+  );
+}
+
+export function isWebviewToExtMessage(value: unknown): value is WebviewToExtMessage {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "type" in value &&
+    typeof (value as { type: unknown }).type === "string"
+  );
+}
+
+export interface ConversationEvent {
+  seq: number;
+  role: "Prompt" | "Assistant" | "Tool" | "Result" | "Progress" | "Error" | "stdout" | "stderr";
+  text: string;
+}
+
+export interface ConversationPage {
+  rows: ConversationEvent[];
+  state: string;
+  epoch: string;
+  first: number;
+  last: number;
+}
+
+export interface ConversationScope extends StepScope {
+  nodeId: string;
+  executionId?: string;
+  attemptId: string;
+}
+
+export interface StepAttempt {
+  input?: unknown;
+  prompt?: string;
+  platform?: string | null;
+  node_name?: string;
+  id: string;
+  node_id: string;
+  graph_id?: string;
+  execution_id?: string;
+  /** Daemon-provided spec binding; never invent. */
+  spec_id?: string;
+  status: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  summary?: string | null;
+  error?: unknown;
+  blocker?: unknown;
+  output?: unknown;
+  result?: unknown;
+  checked?: boolean;
+  lookupError?: string;
+}
+
+export interface StepSnapshot {
+  hasOlder?: boolean;
+  activeExecutionId?: string;
+  /** Current or last spec for Run progress; daemon-provided, never invent. */
+  activeSpecId?: string;
+  topology: GraphTopology;
+  attempts: StepAttempt[];
+  truncated: boolean;
+  blocker?: unknown;
+  events: { id: string; message: string; attemptId?: string }[];
+  eventError?: string;
+  live: boolean;
+}
+
+export interface StepScope {
+  projectHash: string;
+  graphId: string;
+  generation: string;
+  sequence: number;
+}
+
+export function runningStep(status: string) {
+  return /^(running|in_progress|executing|started)$/i.test(status);
+}
+
+export function pendingStep(status: string) {
+  return /^(pending|queued|waiting|scheduled|ready)$/i.test(status);
+}
+
+export function currentAttempts(attempts: StepAttempt[], activeExecutionId?: string) {
+  return activeExecutionId
+    ? attempts.filter(a => a.execution_id === activeExecutionId)
+    : attempts;
+}
+
+/** Graph is busy with an in-flight execution (Run now should queue instead). */
+export function isBusyGraphStatus(status: string, blocked?: boolean): boolean {
+  if (blocked) {
+    return true;
+  }
+  return /^(running|active|in_progress|executing|started|queued)$/i.test(status);
+}
+
+/** Primary status label for display; blocked wins over lifecycle status. Raw status stays unchanged for controls. */
+export function effectiveGraphStatus(status: string, blocked?: boolean): string {
+  return blocked ? "blocked" : status;
+}
+
+/** Resolve Run/Queue button disablement without inventing execution ids. */
+export function resolveSpecActionState(
+  graph: SpecRunGraphOption | undefined,
+  pending?: "run" | "queue",
+): { runDisabled: boolean; queueDisabled: boolean; hint?: string } {
+  if (!graph) {
+    return {
+      runDisabled: true,
+      queueDisabled: true,
+      hint: "No graphs in this project",
+    };
+  }
+  return {
+    runDisabled: !!pending || !!graph.runDisabledReason,
+    queueDisabled: !!pending || !!graph.queueDisabledReason,
+    hint: graph.runDisabledReason ?? graph.queueDisabledReason,
+  };
+}
+
+export type SpecActionRequest = Extract<
+  WebviewToExtMessage,
+  { type: "runSpecNow" | "queueSpec" }
+>;
+
+/**
+ * Build the exact webview→host payload for Run now / Add to queue.
+ * Returns undefined when the selected graph is ineligible (no silent substitute).
+ */
+export function buildSpecActionRequest(
+  action: "run" | "queue",
+  projectHash: string,
+  specId: string,
+  graph: SpecRunGraphOption | undefined,
+): SpecActionRequest | undefined {
+  if (!graph?.queueId) {
+    return undefined;
+  }
+  if (action === "run" && graph.runDisabledReason) {
+    return undefined;
+  }
+  if (action === "queue" && graph.queueDisabledReason) {
+    return undefined;
+  }
+  return {
+    type: action === "run" ? "runSpecNow" : "queueSpec",
+    projectHash,
+    specId,
+    graphId: graph.id,
+    queueId: graph.queueId,
+  };
+}
+
+/**
+ * Group node attempts into graph executions. Known daemon `executionId`s stay
+ * separate; attempts without one share an unlabeled bucket per (graph, spec)
+ * and keep `id` undefined — never mint client-side UUIDs.
+ */
+export function groupGraphExecutions(runs: NodeRunEntry[]): GraphExecution[] {
+  const buckets = new Map<string, NodeRunEntry[]>();
+  for (const run of runs) {
+    const key = run.executionId
+      ? `id:${run.executionId}`
+      : `unknown:${run.graphId}:${run.specId ?? ""}`;
+    const list = buckets.get(key) ?? [];
+    list.push(run);
+    buckets.set(key, list);
+  }
+
+  const executions: GraphExecution[] = [];
+  for (const [key, members] of buckets) {
+    const sorted = members
+      .slice()
+      .sort((a, b) => timeMs(b.startedAt) - timeMs(a.startedAt));
+    const first = sorted[0];
+    const startedAt = sorted.reduce<string | undefined>((earliest, row) => {
+      if (!row.startedAt) {
+        return earliest;
+      }
+      if (!earliest) {
+        return row.startedAt;
+      }
+      return timeMs(row.startedAt) < timeMs(earliest) ? row.startedAt : earliest;
+    }, undefined);
+    const completedAt = sorted.every((r) => r.completedAt)
+      ? sorted.reduce<string | undefined>((latest, row) => {
+          if (!row.completedAt) {
+            return latest;
+          }
+          if (!latest) {
+            return row.completedAt;
+          }
+          return timeMs(row.completedAt) > timeMs(latest) ? row.completedAt : latest;
+        }, undefined)
+      : undefined;
+
+    executions.push({
+      id: key.startsWith("id:") ? first.executionId : undefined,
+      graphId: first.graphId,
+      graphName: first.graphName,
+      specId: first.specId,
+      specCode: first.specCode,
+      specName: first.specName,
+      status: aggregateExecutionStatus(sorted.map((r) => r.status)),
+      startedAt,
+      completedAt,
+      attemptCount: sorted.length,
+      attemptIds: sorted.map((r) => r.id),
+    });
+  }
+
+  return executions.sort((a, b) => timeMs(b.startedAt) - timeMs(a.startedAt));
+}
+
+function timeMs(value?: string): number {
+  if (!value) {
+    return 0;
+  }
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function aggregateExecutionStatus(statuses: string[]): string {
+  if (statuses.some((s) => /^(running|active|in_progress|executing|started)$/i.test(s))) {
+    return "running";
+  }
+  if (statuses.some((s) => /^(fail|failed|error|cancelled|canceled)$/i.test(s))) {
+    return "fail";
+  }
+  if (statuses.length > 0 && statuses.every((s) => /^(pass|passed|success|completed|done)$/i.test(s))) {
+    return "pass";
+  }
+  return statuses[0] ?? "unknown";
+}
+
+export function initialAttempt(topology: GraphTopology, attempts: StepAttempt[]) {
+  for (const node of topology.nodes) {
+    const running = attempts.find(a => a.node_id === node.id && runningStep(a.status));
+    if (running) return running;
+  }
+  return attempts[0];
+}

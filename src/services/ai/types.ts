@@ -1,0 +1,125 @@
+import type {
+  AiProviderChoice as SharedAiProviderChoice,
+  AiProviderStatus,
+  ChatMessage,
+  ChatScope,
+} from "@shared/protocol";
+
+export type AiProviderId = "cursor" | "codex";
+
+export type AiProviderChoice = SharedAiProviderChoice;
+
+export type { AiProviderStatus };
+
+export interface AiProviderCliConfig {
+  enabled: boolean;
+  command: string;
+  model: string;
+  extraArgs: string[];
+}
+
+export interface AiConfig {
+  enabled: boolean;
+  provider: AiProviderChoice;
+  autoFallback: boolean;
+  fallbackOrder: AiProviderId[];
+  timeoutMs: number;
+  cursor: AiProviderCliConfig;
+  codex: AiProviderCliConfig;
+}
+
+export interface AiToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface AiToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+/** Absolute-path attachment files for the active user turn. */
+export interface AiAttachmentFile {
+  id: string;
+  name: string;
+  mime: string;
+  absolutePath: string;
+  kind: "image" | "text";
+  textContent?: string;
+}
+
+/** Live per-turn MCP bridge handle (extension-owned; omit when unavailable). */
+export interface AiToolBridgeSession {
+  turnId: string;
+  serverName: string;
+  cursorConfigDir: string;
+  stdio: {
+    command: string;
+    args: string[];
+    env: Record<string, string>;
+  };
+  live: true;
+}
+
+export interface AiCompletionRequest {
+  scope: ChatScope;
+  messages: ChatMessage[];
+  tools: AiToolDefinition[];
+  cwd: string;
+  timeoutMs: number;
+  /** Extra skill / snapshot context injected ahead of conversation history. */
+  skillContext?: string;
+  /** Files staged for this turn (images + text). */
+  attachmentFiles?: AiAttachmentFile[];
+  /** When set, CLI providers inject turn MCP and prompts advertise invokable tools. */
+  toolBridge?: AiToolBridgeSession;
+  onChunk?: (chunk: string) => void;
+  onReplace?: (text: string) => void;
+  signal?: AbortSignal;
+}
+
+export interface AiCompletionResult {
+  content: string;
+  providerId: string;
+  toolCalls?: AiToolCall[];
+}
+
+export interface AiProvider {
+  readonly id: string;
+  readonly label: string;
+  isAvailable(): Promise<boolean>;
+  complete(request: AiCompletionRequest): Promise<AiCompletionResult>;
+}
+
+export class AiDisabledError extends Error {
+  readonly code = "AI_DISABLED" as const;
+
+  constructor(message = "AI is disabled in Canopy settings.") {
+    super(message);
+    this.name = "AiDisabledError";
+  }
+}
+
+export class AiUnavailableError extends Error {
+  readonly code = "AI_UNAVAILABLE" as const;
+  readonly failures: Array<{ providerId: string; reason: string }>;
+
+  constructor(
+    message: string,
+    failures: Array<{ providerId: string; reason: string }> = [],
+  ) {
+    super(message);
+    this.name = "AiUnavailableError";
+    this.failures = failures;
+  }
+}
+
+export function isAiDisabledError(err: unknown): err is AiDisabledError {
+  return err instanceof AiDisabledError;
+}
+
+export function isAiUnavailableError(err: unknown): err is AiUnavailableError {
+  return err instanceof AiUnavailableError;
+}

@@ -1,0 +1,16 @@
+# Projects and Dashboard
+
+Open **Canopy → Projects** in the Activity Bar. The tree shows active, queued and done counts. Filter by name to find a project. Clear the filter and refresh if a project seems missing. For connection errors see [daemon troubleshooting](architecture.md).
+
+Use **Canopy: Add Project** to register a directory accessible to the daemon. Select its entry to open the project panel. To unregister a project, choose **Remove Project** and confirm the target. The daemon removes the registration and keeps the folder on disk.
+
+## Read a spec
+
+**Dashboard** combines Backlog and Queue. Use the separate **Backlog** tab for a wider view. Search, filter by status or scope and select a sortable column heading to change the order. Expand Done for completed work. Open a spec to read its details and notes. An execution link switches to [Graph](graph.md) for that run.
+
+## Process work
+
+1. If you see **Queue empty**, choose a graph beside a backlog spec. The first ordered graph is the default.
+2. Choose **Add** or drag the spec to Queue. Reorder queued work by dragging or using **Up** and **Down**. Sorting Backlog leaves queue order unchanged.
+3. Choose **Start queue** to run the processor or **Stop queue** to stop it. Inspect the processor in Graph.
+4. Finished members leave automatically. If cleanup fails, use **Retry removal** below Queue. This retries cleanup without rerunning the spec.
