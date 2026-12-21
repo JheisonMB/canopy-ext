@@ -1,8 +1,8 @@
 import { spawn } from "child_process";
 import * as fs from "fs";
-import * as os from "os";
 import * as path from "path";
 import type { Logger } from "../output/logger";
+import { CANOPY_HOME_HINT, resolveCanopyHome, wslArgs, type CanopyHome } from "./canopyHome";
 import type { GraphPendingApproval } from "@shared/protocol";
 
 export interface CanopyProjectRecord {
@@ -226,7 +226,6 @@ interface JsonRpcError {
 export class CanopyClient {
   private sessionId: string | undefined;
   private nextId = 1;
-  private readonly home = os.homedir();
 
   constructor(
     private readonly logger: Logger,
@@ -281,7 +280,8 @@ export class CanopyClient {
    * the registry. Read the same sqlite table unregisterProject already uses.
    */
   async listProjects(): Promise<CanopyProjectRecord[]> {
-    return readProjectRegistry(path.join(this.home, ".canopy", "background_agents.db"));
+    const home = await resolveCanopyHome();
+    return readProjectRegistry(path.join(home.dir, "background_agents.db"), home.wsl);
   }
 
   async registerProject(projectPath: string): Promise<CanopyProjectRecord> {
@@ -303,44 +303,17 @@ export class CanopyClient {
    * local daemon database (same store `project search` reads).
    */
   async unregisterProject(projectHash: string): Promise<void> {
-    const dbPath = path.join(this.home, ".canopy", "background_agents.db");
-    if (!fs.existsSync(dbPath)) {
+    const home = await resolveCanopyHome();
+    const dbPath = path.join(home.dir, "background_agents.db");
+    if (!home.wsl && !fs.existsSync(dbPath)) {
       throw new Error(`Canopy database not found at ${dbPath}`);
     }
 
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(
-        "python3",
-        [
-          "-c",
-          "import sqlite3,sys; conn=sqlite3.connect(sys.argv[1]); cur=conn.execute('DELETE from projects WHERE hash=?', (sys.argv[2],)); conn.commit(); print(cur.rowcount)",
-          dbPath,
-          projectHash,
-        ],
-        { stdio: ["ignore", "pipe", "pipe"] },
-      );
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (d: Buffer) => {
-        stdout += d.toString();
-      });
-      child.stderr.on("data", (d: Buffer) => {
-        stderr += d.toString();
-      });
-      child.on("error", reject);
-      child.on("close", (code) => {
-        if (code !== 0) {
-          reject(new Error(stderr || `unregister exited ${code}`));
-          return;
-        }
-        const deleted = Number(stdout.trim());
-        if (!deleted) {
-          reject(new Error(`No project registry row for hash ${projectHash}`));
-          return;
-        }
-        resolve();
-      });
-    });
+    const stdout = await runRegistryPython(UNREGISTER_SCRIPT, dbPath, [projectHash], home.wsl);
+    const deleted = Number(stdout.trim());
+    if (!deleted) {
+      throw new Error(`No project registry row for hash ${projectHash}`);
+    }
 
     try {
       await this.callToolJson("intelligence_admin", {
@@ -879,10 +852,11 @@ export class CanopyClient {
     this.sessionId = undefined;
   }
 
-  private readToken(): string {
-    const tokenPath = path.join(this.home, ".canopy", "daemon.token");
+  private async readToken(): Promise<string> {
+    const home = await resolveCanopyHome();
+    const tokenPath = path.join(home.dir, "daemon.token");
     if (!fs.existsSync(tokenPath)) {
-      throw new Error(`Missing daemon token at ${tokenPath}`);
+      throw new Error(`Missing daemon token at ${tokenPath}. ${CANOPY_HOME_HINT}`);
     }
     return fs.readFileSync(tokenPath, "utf8").trim();
   }
@@ -979,7 +953,7 @@ export class CanopyClient {
       allowEmpty?: boolean;
     } = {},
   ): Promise<{ sessionId?: string; body: unknown }> {
-    const token = this.readToken();
+    const token = await this.readToken();
     const response = await fetch(this.endpoint, {
       method: "POST",
       headers: {
@@ -1067,21 +1041,35 @@ function mapProjectRegistryTags(tags: unknown): string[] | null {
   }
 }
 
-export async function readProjectRegistry(dbPath: string): Promise<CanopyProjectRecord[]> {
-  if (!fs.existsSync(dbPath)) {
-    throw new Error(`Canopy database not found at ${dbPath}`);
-  }
+/**
+ * The daemon database is read by python3's sqlite module. When the daemon runs
+ * in WSL, the script runs inside WSL too: a WAL database must not be opened
+ * over the \\wsl.localhost share. Inside WSL the script resolves ~/.canopy itself.
+ */
+const WSL_DB_FLAG = "--wsl-home";
+const LIST_SCRIPT = "import json,os,sqlite3,sys; p=os.path.expanduser('~/.canopy/background_agents.db') if sys.argv[1]=='--wsl-home' else sys.argv[1]; "
+  + "os.path.exists(p) or sys.exit('Canopy database not found at '+p); "
+  + "conn=sqlite3.connect(p); conn.row_factory=sqlite3.Row; rows=conn.execute('SELECT hash, path, name, description, tags FROM projects').fetchall(); print(json.dumps([dict(row) for row in rows]))";
+const UNREGISTER_SCRIPT = "import os,sqlite3,sys; p=os.path.expanduser('~/.canopy/background_agents.db') if sys.argv[1]=='--wsl-home' else sys.argv[1]; "
+  + "os.path.exists(p) or sys.exit('Canopy database not found at '+p); "
+  + "conn=sqlite3.connect(p); cur=conn.execute('DELETE from projects WHERE hash=?', (sys.argv[2],)); conn.commit(); print(cur.rowcount)";
 
-  const stdout = await new Promise<string>((resolve, reject) => {
-    const child = spawn(
-      "python3",
-      [
-        "-c",
-        "import json,sqlite3,sys; conn=sqlite3.connect(sys.argv[1]); conn.row_factory=sqlite3.Row; rows=conn.execute('SELECT hash, path, name, description, tags FROM projects').fetchall(); print(json.dumps([dict(row) for row in rows]))",
-        dbPath,
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
+/**
+ * Runs a python one-liner against the registry database and resolves with stdout.
+ * `dbPath` is used for native runs; WSL runs receive the --wsl-home flag instead.
+ */
+function runRegistryPython(
+  script: string,
+  dbPath: string,
+  extra: string[],
+  wsl: CanopyHome["wsl"],
+): Promise<string> {
+  const command = wsl ? "wsl.exe" : "python3";
+  const args: string[] = wsl
+    ? wslArgs(wsl.distro, ["python3", "-c", script, WSL_DB_FLAG, ...extra])
+    : ["-c", script, dbPath, ...extra];
+  return new Promise<string>((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let out = "";
     let err = "";
     child.stdout.on("data", (d: Buffer) => {
@@ -1093,13 +1081,23 @@ export async function readProjectRegistry(dbPath: string): Promise<CanopyProject
     child.on("error", reject);
     child.on("close", (code) => {
       if (code !== 0) {
-        reject(new Error(err || `listProjects exited ${code}`));
+        reject(new Error(err.trim() || `python registry helper exited ${code}`));
         return;
       }
       resolve(out);
     });
   });
+}
 
+export async function readProjectRegistry(
+  dbPath: string,
+  wsl?: CanopyHome["wsl"],
+): Promise<CanopyProjectRecord[]> {
+  if (!wsl && !fs.existsSync(dbPath)) {
+    throw new Error(`Canopy database not found at ${dbPath}`);
+  }
+
+  const stdout = await runRegistryPython(LIST_SCRIPT, dbPath, [], wsl);
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout) as unknown;

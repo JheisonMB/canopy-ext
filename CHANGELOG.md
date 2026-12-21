@@ -1,3 +1,7 @@
+## Unreleased
+
+- feat(windows): Find the Canopy daemon files in the WSL home when VS Code runs on Windows, with `canopy.home` and `canopy.wslDistro` settings to override detection
+
 ## v0.4.24
 
 - feat(graphs): Group ensemble members inside one Visualization border (#159) (add6a44)

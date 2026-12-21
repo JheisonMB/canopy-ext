@@ -25,6 +25,17 @@ If the listing is unavailable, choose **Extensions → … → Install from VSIX
 
 **Canopy requires a separate daemon.** It is a required runtime dependency — not optional, and not bundled in the VSIX. Install and start it on the extension host, where the extension can reach it over loopback on port `7755` by default (inside WSL for Remote–WSL). See the [repository](https://github.com/UniverLab/harness-canopy), [product page](https://univerlab.org/canopy/), and [documentation](https://univerlab.org/canopy/docs/) for install steps, then run `canopy daemon start`. If Projects appears offline, check the daemon and port on that host, then refresh Projects.
 
+## Windows with WSL
+
+When VS Code runs on Windows and the Canopy daemon runs inside WSL2, the extension finds Canopy's files in the WSL home automatically. It reads `daemon.token` and the project registry there, and the daemon answers on the same loopback port (`canopy.daemonPort`, `7755` by default).
+
+If detection picks the wrong location, set these in VS Code settings:
+
+- `canopy.home` — the full path to Canopy's `.canopy` data directory. Leave it empty to detect it.
+- `canopy.wslDistro` — the WSL distribution that runs the daemon. Leave it empty to use the default distribution.
+
+Remote–WSL (VS Code running inside WSL) also works, with no extra settings.
+
 ## Quick start
 
 ```text
