@@ -8,6 +8,8 @@ import { openProjectChat, registerCommands } from "./commands/registerCommands";
 import { notify } from "./notifications/notify";
 import { Logger } from "./output/logger";
 import { CanopyClient } from "./services/canopyClient";
+import { resetCanopyHomeCache, resolveCanopyHome, setCanopyHomeSettingsReader, type CanopyHome } from "./services/canopyHome";
+import * as path from "path";
 import { ProjectService } from "./services/projectService";
 import { ProjectOverviewService } from "./services/projectOverviewService";
 import { ProjectWorkspaceService } from "./services/projectWorkspaceService";
@@ -23,6 +25,7 @@ import {
   ProviderRouter,
   readAiConfig,
 } from "./services/ai";
+import type { AiConfig } from "./services/ai/types";
 import { observeAiStatusNotice } from "./services/ai/aiStatusNoticeNotify";
 import { assertTrustedProject, resolveCanopyWorkdir } from "./services/ai/workdir";
 import { buildSkillContext } from "./skills/skillContext";
@@ -39,6 +42,13 @@ let chatToolBridgeRef: ChatToolBridge | undefined;
 export function activate(context: vscode.ExtensionContext): void {
   const logger = new Logger();
   logger.info("Canopy extension activating");
+  setCanopyHomeSettingsReader(() => {
+    const canopy = vscode.workspace.getConfiguration("canopy");
+    return {
+      home: (canopy.get<string>("home", "") ?? "").trim(),
+      wslDistro: (canopy.get<string>("wslDistro", "") ?? "").trim(),
+    };
+  });
 
   const config = vscode.workspace.getConfiguration();
   const port = config.get<number>(SETTINGS.daemonPort, 7755);
@@ -265,6 +275,27 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(createCanopyStatusBar(projects, panelManager));
   projects.start();
 
+  // The AI CLI file lives in Canopy's data directory, which may be in WSL.
+  let aiConfigWatch: vscode.Disposable | undefined;
+  const bindAiConfig = (home: CanopyHome) => {
+    const apply = (next: AiConfig) => {
+      aiConfig = next;
+      providerRouter.updateConfig(next);
+      logger.info(
+        `AI config updated: enabled=${next.enabled} provider=${next.provider}`,
+      );
+    };
+    aiConfigWatch?.dispose();
+    // The AI config functions take the home that contains `.canopy`.
+    const userHome = path.dirname(home.dir);
+    aiConfigWatch = onAiConfigChange(apply, userHome);
+    apply(readAiConfig(undefined, userHome));
+  };
+  const reportHomeError = (err: unknown) => {
+    logger.error(`Canopy home resolution failed: ${err instanceof Error ? err.message : String(err)}`);
+  };
+  void resolveCanopyHome().then(bindAiConfig, reportHomeError);
+
   context.subscriptions.push(
     logger,
     blockedInvestigator,
@@ -285,12 +316,11 @@ export function activate(context: vscode.ExtensionContext): void {
     contextChat,
     vscode.window.registerWebviewViewProvider(VIEWS.generalChat, generalChat),
     vscode.window.registerWebviewViewProvider(VIEWS.contextChat, contextChat),
-    onAiConfigChange((next) => {
-      aiConfig = next;
-      providerRouter.updateConfig(next);
-      logger.info(
-        `AI config updated: enabled=${next.enabled} provider=${next.provider}`,
-      );
+    { dispose: () => aiConfigWatch?.dispose() },
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (!event.affectsConfiguration("canopy.home") && !event.affectsConfiguration("canopy.wslDistro")) return;
+      resetCanopyHomeCache();
+      void resolveCanopyHome().then(bindAiConfig, reportHomeError);
     }),
     ...registerCommands({
       logger,

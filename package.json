@@ -174,6 +174,16 @@
           "default": 7755,
           "description": "Local Canopy daemon MCP HTTP port"
         },
+        "canopy.home": {
+          "type": "string",
+          "default": "",
+          "description": "Path to Canopy's data directory (the .canopy folder). Leave empty to detect it; on Windows the extension looks in the WSL home."
+        },
+        "canopy.wslDistro": {
+          "type": "string",
+          "default": "",
+          "description": "WSL distribution that runs the Canopy daemon. Empty uses the default distribution."
+        },
         "canopy.refreshIntervalMs": {
           "type": "number",
           "default": 5000,

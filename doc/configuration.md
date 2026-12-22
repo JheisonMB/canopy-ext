@@ -6,6 +6,8 @@ Search Settings for `@ext:lobo1111.canopy-ext`. Keep personal prompts in User Se
 | --- | --- | --- |
 | `canopy.logLevel` | `"info"` | Minimum log level written to the Canopy Output channel (debug, info, warn, error) |
 | `canopy.daemonPort` | `7755` | Local Canopy daemon MCP HTTP port |
+| `canopy.home` | `""` | Path to Canopy's data directory (the `.canopy` folder). Leave empty to detect it; on Windows an empty value keeps probing the WSL home until `daemon.token` appears. A `\\wsl.localhost` or `\\wsl$` value is treated as a WSL install. |
+| `canopy.wslDistro` | `""` | WSL distribution that runs the Canopy daemon. Empty uses the default distribution. |
 | `canopy.refreshIntervalMs` | `5000` | Projects refresh immediately after local writes. Lower this polling interval for faster updates from external changes (minimum 1000 ms). |
 | `canopy.autoInvestigateBlockers` | `true` | When a registered project's graph becomes blocked, open Project Chat to investigate automatically |
 | `canopy.ai.enabled` | `true` | Enable AI responses in Canopy chats |
