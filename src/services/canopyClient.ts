@@ -2,7 +2,13 @@ import { spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import type { Logger } from "../output/logger";
-import { CANOPY_HOME_HINT, resolveCanopyHome, wslArgs, type CanopyHome } from "./canopyHome";
+import {
+  CANOPY_HOME_HINT,
+  resolveCanopyHome,
+  windowsPathToWsl,
+  wslArgs,
+  type CanopyHome,
+} from "./canopyHome";
 import type { GraphPendingApproval } from "@shared/protocol";
 
 export interface CanopyProjectRecord {
@@ -1044,30 +1050,40 @@ function mapProjectRegistryTags(tags: unknown): string[] | null {
 /**
  * The daemon database is read by python3's sqlite module. When the daemon runs
  * in WSL, the script runs inside WSL too: a WAL database must not be opened
- * over the \\wsl.localhost share. Inside WSL the script resolves ~/.canopy itself.
+ * over the \\wsl.localhost share. The Windows/UNC path is converted with
+ * `wslpath` so a `canopy.home` override opens that directory, not only $HOME.
  */
-const WSL_DB_FLAG = "--wsl-home";
-const LIST_SCRIPT = "import json,os,sqlite3,sys; p=os.path.expanduser('~/.canopy/background_agents.db') if sys.argv[1]=='--wsl-home' else sys.argv[1]; "
+const LIST_SCRIPT = "import json,os,sqlite3,sys; p=sys.argv[1]; "
   + "os.path.exists(p) or sys.exit('Canopy database not found at '+p); "
   + "conn=sqlite3.connect(p); conn.row_factory=sqlite3.Row; rows=conn.execute('SELECT hash, path, name, description, tags FROM projects').fetchall(); print(json.dumps([dict(row) for row in rows]))";
-const UNREGISTER_SCRIPT = "import os,sqlite3,sys; p=os.path.expanduser('~/.canopy/background_agents.db') if sys.argv[1]=='--wsl-home' else sys.argv[1]; "
+const UNREGISTER_SCRIPT = "import os,sqlite3,sys; p=sys.argv[1]; "
   + "os.path.exists(p) or sys.exit('Canopy database not found at '+p); "
   + "conn=sqlite3.connect(p); cur=conn.execute('DELETE from projects WHERE hash=?', (sys.argv[2],)); conn.commit(); print(cur.rowcount)";
 
+function isLinuxAbsPath(dbPath: string): boolean {
+  return dbPath.startsWith("/") && !dbPath.startsWith("//") && !dbPath.includes("\\");
+}
+
+async function registryDbPathForWsl(dbPath: string, distro: string | undefined): Promise<string> {
+  if (isLinuxAbsPath(dbPath)) return dbPath;
+  return windowsPathToWsl(dbPath, distro);
+}
+
 /**
  * Runs a python one-liner against the registry database and resolves with stdout.
- * `dbPath` is used for native runs; WSL runs receive the --wsl-home flag instead.
+ * Native runs use `dbPath` as given. WSL runs convert it with `wslpath` first.
  */
-function runRegistryPython(
+async function runRegistryPython(
   script: string,
   dbPath: string,
   extra: string[],
   wsl: CanopyHome["wsl"],
 ): Promise<string> {
+  const resolvedPath = wsl ? await registryDbPathForWsl(dbPath, wsl.distro) : dbPath;
   const command = wsl ? "wsl.exe" : "python3";
   const args: string[] = wsl
-    ? wslArgs(wsl.distro, ["python3", "-c", script, WSL_DB_FLAG, ...extra])
-    : ["-c", script, dbPath, ...extra];
+    ? wslArgs(wsl.distro, ["python3", "-c", script, resolvedPath, ...extra])
+    : ["-c", script, resolvedPath, ...extra];
   return new Promise<string>((resolve, reject) => {
     const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let out = "";

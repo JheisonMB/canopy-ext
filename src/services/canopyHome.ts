@@ -37,6 +37,22 @@ export function wslArgs(distro: string | undefined, command: string[]): string[]
   return [...(distro ? ["-d", distro] : []), "-e", ...command];
 }
 
+/**
+ * Distro name from a WSL UNC path (`\\wsl.localhost\<distro>\...` or
+ * `\\wsl$\<distro>\...`). Host match is case-insensitive; slashes may mix.
+ */
+export function parseWslUncDistro(homePath: string): string | undefined {
+  const normalized = homePath.replace(/\//g, "\\");
+  const match = /^\\\\wsl(?:\.localhost|\$)\\([^\\]+)/i.exec(normalized);
+  const distro = match?.[1]?.trim();
+  return distro || undefined;
+}
+
+function looksLikeWslUnc(homePath: string): boolean {
+  const normalized = homePath.replace(/\//g, "\\");
+  return /^\\\\wsl(?:\.localhost|\$)(?:\\|$)/i.test(normalized);
+}
+
 function wslCanopyDir(distro: string | undefined): Promise<string | undefined> {
   return new Promise((resolve) => {
     execFile(
@@ -50,12 +66,48 @@ function wslCanopyDir(distro: string | undefined): Promise<string | undefined> {
   });
 }
 
+/** Convert a Windows or WSL UNC path to the Linux path inside the distro. */
+export function windowsPathToWsl(windowsPath: string, distro?: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "wsl.exe",
+      wslArgs(distro, ["wslpath", "-u", windowsPath]),
+      { timeout: WSL_TIMEOUT_MS, windowsHide: true },
+      (error, stdout) => {
+        const converted = stdout?.trim();
+        if (error || !converted) {
+          reject(error ?? new Error(`Could not convert ${windowsPath} with wslpath`));
+          return;
+        }
+        resolve(converted);
+      },
+    );
+  });
+}
+
+function windowsCanopyDir(): string {
+  return path.win32.join(process.env.USERPROFILE || homedir(), ".canopy");
+}
+
+function homeFromOverride(settings: CanopyHomeSettings): CanopyHome {
+  const dir = settings.home;
+  if (process.platform !== "win32") return { dir };
+
+  const uncDistro = parseWslUncDistro(dir);
+  if (uncDistro) return { dir, wsl: { distro: uncDistro } };
+
+  const distro = settings.wslDistro || undefined;
+  if (looksLikeWslUnc(dir) && distro) return { dir, wsl: { distro } };
+  if (distro) return { dir, wsl: { distro } };
+  return { dir };
+}
+
 /** Uncached resolution. Exported so tests can inject settings. */
 export async function locateCanopyHome(settings: CanopyHomeSettings): Promise<CanopyHome> {
-  if (settings.home) return { dir: settings.home };
+  if (settings.home) return homeFromOverride(settings);
   if (process.platform !== "win32") return { dir: path.join(homedir(), ".canopy") };
 
-  const windowsDir = path.win32.join(process.env.USERPROFILE || homedir(), ".canopy");
+  const windowsDir = windowsCanopyDir();
   if (existsSync(path.win32.join(windowsDir, "daemon.token"))) return { dir: windowsDir };
 
   const distro = settings.wslDistro || undefined;
@@ -66,11 +118,36 @@ export async function locateCanopyHome(settings: CanopyHomeSettings): Promise<Ca
   return { dir: windowsDir };
 }
 
+/**
+ * Cache a usable token, an explicit `canopy.home`, or a non-Windows home.
+ * A win32 fallback because neither token existed must not be cached, so the
+ * next Projects refresh can probe WSL again after the daemon starts.
+ */
+export function shouldCacheCanopyHome(home: CanopyHome, settings: CanopyHomeSettings): boolean {
+  if (settings.home || process.platform !== "win32") return true;
+  if (home.wsl) return true;
+  return existsSync(path.win32.join(windowsCanopyDir(), "daemon.token"));
+}
+
 let cached: Promise<CanopyHome> | undefined;
 
 export function resolveCanopyHome(): Promise<CanopyHome> {
-  cached ??= locateCanopyHome(readSettings());
-  return cached;
+  if (cached) return cached;
+  const settings = readSettings();
+  const pending = locateCanopyHome(settings).then(
+    (home) => {
+      if (!shouldCacheCanopyHome(home, settings) && cached === pending) {
+        cached = undefined;
+      }
+      return home;
+    },
+    (err: unknown) => {
+      if (cached === pending) cached = undefined;
+      throw err;
+    },
+  );
+  cached = pending;
+  return pending;
 }
 
 export function resetCanopyHomeCache(): void {

@@ -27,11 +27,11 @@ If the listing is unavailable, choose **Extensions → … → Install from VSIX
 
 ## Windows with WSL
 
-When VS Code runs on Windows and the Canopy daemon runs inside WSL2, the extension finds Canopy's files in the WSL home automatically. It reads `daemon.token` and the project registry there, and the daemon answers on the same loopback port (`canopy.daemonPort`, `7755` by default).
+When VS Code runs on Windows and the Canopy daemon runs inside WSL2, the extension finds Canopy's files in the WSL home automatically. It reads `daemon.token` and the project registry there, and the daemon answers on the same loopback port (`canopy.daemonPort`, `7755` by default). If VS Code starts before the daemon, an empty `canopy.home` keeps looking in WSL until the token appears; refresh Projects after the daemon starts.
 
 If detection picks the wrong location, set these in VS Code settings:
 
-- `canopy.home` — the full path to Canopy's `.canopy` data directory. Leave it empty to detect it.
+- `canopy.home` — the full path to Canopy's `.canopy` data directory. Leave it empty to detect it. A `\\wsl.localhost` or `\\wsl$` path is treated as a WSL install, and the project registry is opened inside that distribution.
 - `canopy.wslDistro` — the WSL distribution that runs the daemon. Leave it empty to use the default distribution.
 
 Remote–WSL (VS Code running inside WSL) also works, with no extra settings.

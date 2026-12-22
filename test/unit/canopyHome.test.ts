@@ -50,14 +50,54 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetCanopyHomeCache();
   if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
   if (originalUserProfile === undefined) delete process.env.USERPROFILE;
   else process.env.USERPROFILE = originalUserProfile;
 });
 
-it("uses the canopy.home setting verbatim when it is set", async () => {
+it("uses a native canopy.home directory when wslDistro is empty", async () => {
   h.settings.home = "D:\\custom\\.canopy";
   expect(await resolveCanopyHome()).toEqual({ dir: "D:\\custom\\.canopy" });
+  expect(h.execFile).not.toHaveBeenCalled();
+});
+
+it("treats a wsl.localhost canopy.home path as a WSL install", async () => {
+  h.settings.home = "\\\\wsl.localhost\\Ubuntu\\home\\me\\.canopy";
+  expect(await resolveCanopyHome()).toEqual({
+    dir: "\\\\wsl.localhost\\Ubuntu\\home\\me\\.canopy",
+    wsl: { distro: "Ubuntu" },
+  });
+  expect(h.execFile).not.toHaveBeenCalled();
+});
+
+it("treats a wsl$ canopy.home path as a WSL install", async () => {
+  h.settings.home = "\\\\wsl$\\Ubuntu-24.04\\home\\me\\.canopy";
+  expect(await locateCanopyHome({ home: h.settings.home, wslDistro: "" })).toEqual({
+    dir: "\\\\wsl$\\Ubuntu-24.04\\home\\me\\.canopy",
+    wsl: { distro: "Ubuntu-24.04" },
+  });
+});
+
+it("parses mixed-slash WSL UNC canopy.home paths case-insensitively", async () => {
+  expect(
+    await locateCanopyHome({
+      home: "//WSL.LOCALHOST/Ubuntu/home/me/.canopy",
+      wslDistro: "",
+    }),
+  ).toEqual({
+    dir: "//WSL.LOCALHOST/Ubuntu/home/me/.canopy",
+    wsl: { distro: "Ubuntu" },
+  });
+});
+
+it("marks a non-UNC canopy.home as WSL when wslDistro is set on Windows", async () => {
+  expect(
+    await locateCanopyHome({ home: "D:\\custom\\.canopy", wslDistro: "Ubuntu" }),
+  ).toEqual({
+    dir: "D:\\custom\\.canopy",
+    wsl: { distro: "Ubuntu" },
+  });
   expect(h.execFile).not.toHaveBeenCalled();
 });
 
@@ -111,6 +151,18 @@ it("falls back to the Windows home so the missing-token error still names a path
 it("falls back when wsl.exe answers but the token is not there", async () => {
   wslAnswers(`${WSL_CANOPY}\n`);
   expect(await locateCanopyHome({ home: "", wslDistro: "" })).toEqual({ dir: WIN_CANOPY });
+});
+
+it("does not cache a no-token Windows fallback, and finds WSL after the daemon starts", async () => {
+  wslAnswers(undefined);
+  expect(await resolveCanopyHome()).toEqual({ dir: WIN_CANOPY });
+
+  h.existing.add(`${WSL_CANOPY}\\daemon.token`);
+  wslAnswers(`${WSL_CANOPY}\n`);
+  expect(await resolveCanopyHome()).toEqual({
+    dir: WSL_CANOPY,
+    wsl: { distro: undefined },
+  });
 });
 
 it("caches the resolution until resetCanopyHomeCache is called", async () => {

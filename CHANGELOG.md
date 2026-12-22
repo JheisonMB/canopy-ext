@@ -1,6 +1,7 @@
 ## Unreleased
 
 - feat(windows): Find the Canopy daemon files in the WSL home when VS Code runs on Windows, with `canopy.home` and `canopy.wslDistro` settings to override detection
+- fix(windows): Keep probing the WSL Canopy home until `daemon.token` appears, and treat a `canopy.home` WSL UNC path as a WSL install so the registry opens inside that distro
 
 ## v0.4.24
 
